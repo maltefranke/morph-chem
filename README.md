@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://arxiv.org/abs/2606.07239v1">Paper: arXiv v1 · June 2026</a> ·
+  <a href="https://arxiv.org/abs/2606.07239">Paper on arXiv</a> ·
   <a href="https://github.com/maltefranke/morph-chem/blob/main/pyproject.toml">Code version: 0.1.0</a>
 </p>
 
