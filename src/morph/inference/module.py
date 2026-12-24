@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 
@@ -11,8 +10,9 @@ import pytorch_lightning as pl
 import torch
 
 from morph.model.build import prepare_model_data
-from morph.model.layers.attention import fix_efficient_attention_bias_metadata
 from morph.model.lightning._sampling import SamplingMixin
+from morph.native import prepare_native
+from morph.performance import active_preset, current_scope, with_performance
 from morph.utils.checkpoints import canonicalize_state_dict, state_dict_for_module
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ class InferenceModule(SamplingMixin, pl.LightningModule):
 
     def __init__(self, cfg: DictConfig, data: ModelData):
         super().__init__()
+        self._performance = current_scope()
         self.model = hydra.utils.instantiate(cfg.model.module.model)
         self.vocab = data.vocab
         self.distributions = data.prior
@@ -42,14 +43,16 @@ class InferenceModule(SamplingMixin, pl.LightningModule):
     def _get_model(self):
         return self.model
 
+    @with_performance
     def forward(self, *args, **kwargs):
         """Forward through the selected inference network."""
         return self.model(*args, **kwargs)
 
+    @with_performance
     def compile(self):
-        """Compile the single network unless MORPH_COMPILE=0."""
-        if not self.is_compiled and os.environ.get("MORPH_COMPILE", "1") != "0":
-            fix_efficient_attention_bias_metadata()
+        """An explicit compile request takes precedence over generation defaults."""
+        if not self.is_compiled and active_preset() != "reference":
+            prepare_native()
             self.model.compile(dynamic=True)
             self.is_compiled = True
 

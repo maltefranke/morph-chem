@@ -8,8 +8,6 @@ and residual graph-centred coordinate prediction.
 
 from __future__ import annotations
 
-import math
-import os
 from typing import TYPE_CHECKING, Any
 
 import hydra
@@ -18,16 +16,47 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.utils import scatter
 
+from morph.model.layers import TRITON_AVAILABLE
 from morph.model.layers import lora as lora_layers
 from morph.model.layers.attention import (
+    PackedBias,
     PairBias,
     compute_dense_index,
     packed_self_attention,
+    scale_pair_bias,
 )
-from morph.model.layers.embedding import RBFEmbedding
-from morph.model.layers.heads import InsertionEdgePredictorMixin
-from morph.model.layers.kernels import graph_broadcast, normalized_edge_features
+from morph.model.layers.embedding import (
+    Embedding,
+    ExtrapolatableCountEmbedding,
+    RBFEmbedding,
+    TimeEmbedding,
+)
+from morph.model.layers.heads import InsertionEdgePredictorMixin, MultiHeadModule
+from morph.model.layers.kernels import (
+    fused_swiglu,
+    graph_broadcast,
+    swiglu_gate,
+    training_conditioning,
+    training_swiglu,
+)
 from morph.model.layers.lora import LoRALinear
+from morph.model.layers.symmetric_edges import (
+    bond_readout_inputs,
+    can_factor_projection,
+    can_reuse_rows,
+    factored_edge_projection,
+    normalized_edge_features,
+    symmetric_edge_features,
+)
+from morph.native import cuda_enabled
+from morph.performance import (
+    active_preset,
+    current_scope,
+    fast_enabled,
+    fast_training,
+    option,
+    with_performance,
+)
 from morph.utils.graph_math import batched_triu_edge_layout
 
 if TYPE_CHECKING:
@@ -35,20 +64,59 @@ if TYPE_CHECKING:
 
     from morph.dataset.core.atomic_data import ChemBatch
 
-USE_DENSE_INDEX = os.environ.get("MORPH_DENSE_INDEX", "1") == "1"
+
+def dense_index_enabled():
+    return option("DENSE_INDEX", "1") == "1"
+
+
+def grouped_adaln_enabled():
+    return active_preset() == "tfpo"
+
+
+def _native_graph_transform(x, second, third, batch_idx):
+    # Inductor can fuse these operations with the surrounding normalization.
+    return (
+        cuda_enabled()
+        and not torch.compiler.is_compiling()
+        and torch.is_inference_mode_enabled()
+        and x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.dtype == second.dtype == third.dtype
+        and x.device == second.device == third.device == batch_idx.device
+        and batch_idx.dtype == torch.long
+        and batch_idx.ndim == 1
+        and x.ndim == second.ndim == third.ndim == 2
+        and x.shape == (batch_idx.numel(), third.shape[1])
+        and not torch._C._are_functorch_transforms_active()
+    )
 
 
 def modulate(
     x: torch.Tensor,
     shift: torch.Tensor,
     scale: torch.Tensor,
-    batch_idx: torch.Tensor,
+    batch_idx: torch.Tensor | None,
     offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply graph-level adaptive modulation to packed node features."""
+    if batch_idx is None:
+        return x * (1 + scale) + shift
+    if (
+        _native_graph_transform(x, shift, scale, batch_idx)
+        and shift.shape == scale.shape
+    ):
+        return torch.ops.morph_native.graph_modulate(x, shift, scale, batch_idx)
     return x * (1 + graph_broadcast(scale, batch_idx, offsets)) + graph_broadcast(
         shift, batch_idx, offsets
     )
+
+
+def _gated_residual(x, value, gate, batch_idx, offsets):
+    if batch_idx is None:
+        return x + gate * value
+    if _native_graph_transform(x, value, gate, batch_idx) and x.shape == value.shape:
+        return torch.ops.morph_native.graph_residual(x, value, gate, batch_idx)
+    return x + graph_broadcast(gate, batch_idx, offsets) * value
 
 
 class FinalLayer(nn.Module):
@@ -92,8 +160,14 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply a SiLU-gated feed-forward projection."""
-        gate, value = self.gate_value(x).chunk(2, dim=-1)
-        return self.out_proj(F.silu(gate) * value)
+        if fast_training() and self.training:
+            out = training_swiglu(x, self.gate_value, self.out_proj, bond=False)
+            if out is not None:
+                return out
+        gated = fused_swiglu(x, self.gate_value) if not self.training else None
+        if gated is None:
+            gated = swiglu_gate(self.gate_value(x))
+        return self.out_proj(gated)
 
 
 class DiTBlock(nn.Module):
@@ -134,6 +208,52 @@ class DiTBlock(nn.Module):
             nn.SiLU(), nn.Linear(hidden_dim, 6 * hidden_dim)
         )
 
+    def _supports_fused_adaln(self, x, modulation, offsets):
+        return (
+            training_conditioning is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+            and x.is_cuda
+            and x.dtype == modulation.dtype == torch.bfloat16
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and x.ndim == modulation.ndim == 2
+            and x.shape[1] == 512
+            and modulation.shape[1] == 3072
+            and modulation.shape[0] > 0
+            and offsets is not None
+            and offsets.is_contiguous()
+            and offsets.device == x.device
+            and offsets.ndim == 1
+            and offsets.shape[0] == modulation.shape[0] + 1
+            and offsets.dtype in (torch.int32, torch.int64)
+            and x.is_contiguous()
+            and modulation.is_contiguous()
+            and type(self.mlp) is SwiGLU
+            and all(
+                type(norm) is nn.LayerNorm
+                and not norm.elementwise_affine
+                and norm.normalized_shape == (512,)
+                and can_reuse_rows(norm)
+                for norm in (self.norm1, self.norm2)
+            )
+            and all(
+                type(layer) is nn.Linear and can_reuse_rows(layer)
+                for layer in (
+                    self.qkv,
+                    self.proj,
+                    self.mlp.gate_value,
+                    self.mlp.out_proj,
+                )
+            )
+            and can_reuse_rows(self.mlp)
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_backward_hooks
+            and not nn.modules.module._global_backward_pre_hooks
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -141,11 +261,14 @@ class DiTBlock(nn.Module):
         batch_idx: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
-        pair_bias: torch.Tensor | None = None,
+        pair_bias: torch.Tensor | PackedBias | None = None,
         atom_mask: torch.Tensor | None = None,
         dense_slot: torch.Tensor | None = None,
         *,
         normalized_attention_input: torch.Tensor | None = None,
+        pair_bias_scale: torch.Tensor | None = None,
+        condition_index: torch.Tensor | None = None,
+        canonical_padding: bool = False,
     ) -> torch.Tensor:
         """Apply conditioned packed attention and gated feed-forward updates.
 
@@ -154,16 +277,40 @@ class DiTBlock(nn.Module):
         changes only the attention branch input; ``x`` remains the raw residual
         skip. Omitting it retains the pretrained block's original computation.
         """
+        modulation = self.adaLN_modulation(c)
+        condition_batch = batch_idx if condition_index is None else condition_index
+        if (
+            grouped_adaln_enabled()
+            and modulation.is_cuda
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            # Reduce all six conditioning gradients in one graph-broadcast backward.
+            modulation = graph_broadcast(modulation, batch_idx, cu_seqlens)
+            condition_batch = None
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.adaLN_modulation(c).chunk(6, dim=1)
+            modulation.chunk(6, dim=1)
         )
 
-        x_norm = (
-            self.norm1(x)
-            if normalized_attention_input is None
-            else normalized_attention_input
+        fused = (
+            fast_training()
+            and condition_index is None
+            and condition_batch is not None
+            and normalized_attention_input is None
+            and self._supports_fused_adaln(x, modulation, cu_seqlens)
         )
-        x_mod = modulate(x_norm, shift_msa, scale_msa, batch_idx, cu_seqlens)
+        if fused:
+            adaptive, residual = training_conditioning
+            x, x_mod = adaptive(
+                x, shift_msa, scale_msa, batch_idx, cu_seqlens, self.norm1.eps
+            )
+        else:
+            x_norm = (
+                self.norm1(x)
+                if normalized_attention_input is None
+                else normalized_attention_input
+            )
+            x_mod = modulate(x_norm, shift_msa, scale_msa, condition_batch, cu_seqlens)
         qkv = self.qkv(x_mod).view(-1, 3, self.num_heads, self.head_dim)
         attn_out = packed_self_attention(
             qkv,
@@ -171,18 +318,33 @@ class DiTBlock(nn.Module):
             max_seqlen,
             batch_idx,
             pair_bias=pair_bias,
+            pair_bias_scale=pair_bias_scale,
             atom_mask=atom_mask,
             dense_slot=dense_slot,
             q_norm=self.q_norm,
             k_norm=self.k_norm,
+            canonical_padding=canonical_padding,
         )
         attn_out = self.proj(attn_out.reshape(-1, self.hidden_dim))
 
-        x = x + graph_broadcast(gate_msa, batch_idx, cu_seqlens) * attn_out
-        x = x + graph_broadcast(gate_mlp, batch_idx, cu_seqlens) * self.mlp(
-            modulate(self.norm2(x), shift_mlp, scale_mlp, batch_idx, cu_seqlens)
+        if fused:
+            x, h = adaptive(
+                x,
+                shift_mlp,
+                scale_mlp,
+                batch_idx,
+                cu_seqlens,
+                self.norm2.eps,
+                attn_out,
+                gate_msa,
+            )
+            return residual(x, self.mlp(h), gate_mlp, batch_idx, cu_seqlens)
+
+        x = _gated_residual(x, attn_out, gate_msa, condition_batch, cu_seqlens)
+        mlp_out = self.mlp(
+            modulate(self.norm2(x), shift_mlp, scale_mlp, condition_batch, cu_seqlens)
         )
-        return x
+        return _gated_residual(x, mlp_out, gate_mlp, condition_batch, cu_seqlens)
 
 
 class SymmetricEdgeDecoder(nn.Module):
@@ -214,24 +376,45 @@ class SymmetricEdgeDecoder(nn.Module):
         self,
         h: torch.Tensor,
         edge_index: tuple[torch.Tensor, torch.Tensor],
-        edge_embed: torch.Tensor,
+        edge_embed: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         distance_embed: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        readout=None,
+        node_layout=None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Decode symmetric edge features from nodes, bonds, and distances."""
         rows, cols = edge_index
         p = self.node_proj(h)
+        if isinstance(edge_embed, tuple):
+            tokens, table = edge_embed
+            if can_factor_projection(self.output):
+                first = factored_edge_projection(
+                    p,
+                    edge_index,
+                    tokens,
+                    table,
+                    distance_embed,
+                    self.output[0],
+                    self.output[1],
+                    layout=node_layout,
+                    defer_sum=fast_training() and readout is not None,
+                )
+                if readout is not None:
+                    return bond_readout_inputs(first, self.output[2], readout)
+                return self.output[3](self.output[2](first))
+            edge_embed = table[tokens]
         normalized = normalized_edge_features(
-            p, edge_index, edge_embed, distance_embed, self.output[0]
+            p,
+            edge_index,
+            edge_embed,
+            distance_embed,
+            self.output[0],
+            next_linear=self.output[1],
         )
         if normalized is not None:
             return self.output[3](self.output[2](self.output[1](normalized)))
-        p_i, p_j = p[rows], p[cols]
-        scale = math.sqrt(0.5)
-        pair_sum = scale * (p_i + p_j)
-        pair_difference = scale * (p_i - p_j).abs()
-        del p_i, p_j
         return self.output(
-            torch.cat([pair_sum, pair_difference, edge_embed, distance_embed], dim=-1)
+            symmetric_edge_features(p, rows, cols, edge_embed, distance_embed)
         )
 
 
@@ -281,7 +464,20 @@ class ResidualCoordinateReadout(nn.Module):
         return x_1 - center[batch]
 
 
-class DiTBackbone(nn.Module):
+class ScopedModule(nn.Module):
+    """Keep the scope outside the compiled forward and preserve nn.Module hooks."""
+
+    def __init__(self):
+        super().__init__()
+        self._performance = current_scope()
+
+    @with_performance
+    def __call__(self, *args, **kwargs):
+        """Use the bound scope around PyTorch's usual call machinery."""
+        return super().__call__(*args, **kwargs)
+
+
+class DiTBackbone(ScopedModule):
     """Scalar DiT trunk with learned geometry scaling in every layer/head."""
 
     LORA_TARGETS = ("qkv", "proj", "mlp.gate_value", "mlp.out_proj")
@@ -439,14 +635,19 @@ class DiTBackbone(nn.Module):
             return None
         block = self.blocks[index]
         if self.pair_bias_mode == "scale":
-            # Multiplying a padded -inf by a learnable factor gives NaN factor
-            # gradients; scale finite entries and restore padding afterwards.
-            valid = torch.isfinite(pair_bias)
-            scaled = pair_bias.masked_fill(~valid, 0) * block.geometry_scale.to(
-                pair_bias.dtype
-            ).view(1, -1, 1, 1)
-            return scaled.masked_fill(~valid, -torch.inf)
+            return scale_pair_bias(pair_bias, block.geometry_scale)
         return pair_bias
+
+    def block_bias(self, pair_bias, index):
+        """Share a single bias across layers saved for packed attention backward."""
+        if (
+            fast_training()
+            and torch.is_grad_enabled()
+            and self.pair_bias_mode == "scale"
+            and pair_bias.is_cuda
+        ):
+            return pair_bias, self.blocks[index].geometry_scale
+        return self.pair_bias_for_layer(pair_bias, index), None
 
     def enable_lora(
         self,
@@ -563,15 +764,99 @@ class DiTBackbone(nn.Module):
         cond: torch.Tensor,
         batch: torch.Tensor,
         node_counts: torch.Tensor | None = None,
+        *,
+        projected: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Project packed node inputs and graph conditioning."""
         batch_size = cond.shape[0]
-        h = self.input_proj(a_embed) + self.pos_embedding(x)
+        h = (a_embed if projected else self.input_proj(a_embed)) + self.pos_embedding(x)
         c = self.cond_proj(cond)
         if node_counts is None:
             node_counts = torch.bincount(batch, minlength=batch_size)
         cu_seqlens = F.pad(node_counts.cumsum(dim=0), (1, 0)).to(torch.int32)
         return h, cu_seqlens, c
+
+    def _bias_edges(self, e_embed, projected_tokens=False):
+        if isinstance(e_embed, tuple):
+            # Apply the attention projection to the same small table. A dense
+            # selector avoids a heavily contended scatter into four rows.
+            tokens, table = e_embed
+            projected = self.pair_bias.edge_to_hidden(table)
+            selector = F.one_hot(tokens.long(), num_classes=table.shape[0])
+            bias_edges = selector.to(projected.dtype) @ projected
+            projected_tokens = True
+        else:
+            bias_edges = e_embed
+        return bias_edges, projected_tokens
+
+    def _bias_layout(self, h, edge_layout, max_seqlen, triangle_bias=False):
+        """Share packed molecular attention across conditioned and base training."""
+        trim_padding = (
+            fast_training()
+            and torch.is_grad_enabled()
+            and type(self.pair_bias) is PairBias
+            and "forward" not in self.pair_bias.__dict__
+            and "_scatter_bias" not in self.pair_bias.__dict__
+            and not self.pair_bias._forward_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        )
+        pack_bias = (
+            TRITON_AVAILABLE
+            and trim_padding
+            and self.training
+            and self.pair_bias_mode == "scale"
+            and not triangle_bias
+            and dense_index_enabled()
+            and edge_layout is not None
+            and 0 < max_seqlen <= 128
+            and h.is_cuda
+            and torch.cuda.get_device_capability(h.device) == (8, 9)
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.are_deterministic_algorithms_enabled()
+            and can_reuse_rows(self.pair_bias)
+            and all(
+                type(block) is DiTBlock
+                and can_reuse_rows(block)
+                and block.num_heads == 16
+                and block.head_dim == 32
+                and type(block.q_norm) is nn.RMSNorm
+                and type(block.k_norm) is nn.RMSNorm
+                and can_reuse_rows(block.q_norm)
+                and can_reuse_rows(block.k_norm)
+                for block in self.blocks
+            )
+        )
+        return trim_padding, pack_bias
+
+    def _node_layout(self, h, pairs, node_counts, batch):
+        """Offsets for reducing gradients over all pairs incident to each atom."""
+        node_layout = None
+        if (
+            TRITON_AVAILABLE
+            and fast_training()
+            and self.training
+            and torch.is_grad_enabled()
+            and isinstance(pairs, tuple)
+            and h.is_cuda
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and type(self.edge_output) is SymmetricEdgeDecoder
+            and self.edge_output.output[1].out_features == 256
+            and pairs[0].numel() > 0
+        ):
+            counts = node_counts.long()
+            pair_counts = counts * (counts - 1) // 2
+            node_layout = torch.stack(
+                (
+                    counts.cumsum(0) - counts,
+                    counts,
+                    pair_counts.cumsum(0) - pair_counts,
+                ),
+                dim=1,
+            )[batch].contiguous()
+        return node_layout
 
     def decode(
         self,
@@ -580,9 +865,14 @@ class DiTBackbone(nn.Module):
         batch_idx: torch.Tensor,
         x: torch.Tensor,
         edge_index: tuple[torch.Tensor, torch.Tensor],
-        e_embed: torch.Tensor,
+        e_embed: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         distance_embed: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        *,
+        readout=None,
+        node_layout=None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ]:
         """Apply the node, position, and undirected-edge output projections."""
         h = self.node_out(self.final_layer(h, c, batch_idx))
         # Preserve independent dropout draws for custom stochastic RBF configs.
@@ -590,7 +880,12 @@ class DiTBackbone(nn.Module):
         if self.training and self._rbf_has_dropout:
             rows, cols = edge_index
             distance_embed = self.rbf_embedding((x[rows] - x[cols]).norm(dim=1))
-        e_out = self.edge_output(h, edge_index, e_embed, distance_embed)
+        options = {}
+        if readout is not None:
+            options["readout"] = readout
+        if node_layout is not None:
+            options["node_layout"] = node_layout
+        e_out = self.edge_output(h, edge_index, e_embed, distance_embed, **options)
         return h, self.pos_out(h, x, batch_idx, c.shape[0]), e_out
 
     def forward(
@@ -599,29 +894,52 @@ class DiTBackbone(nn.Module):
         x: torch.Tensor,
         cond: torch.Tensor,
         edge_index: tuple[torch.Tensor, torch.Tensor],
-        e_embed: torch.Tensor,
+        e_embed: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         batch: torch.Tensor,
         max_seqlen: int,
         atom_types: torch.Tensor | None = None,
         node_counts: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the packed DiT and return node, position, and triu edge features."""
+        edge_layout: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_edges: bool = False,
+        condition_by_size: bool = False,
+        triangle_bias: bool = False,
+        lean_generation: bool = False,
+        projected_tokens: bool = False,
+        readout=None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        torch.Tensor,
+    ]:
+        """Return nodes, positions, decoded pairs and the directed index map.
+
+        Deferred inference returns the two decoder inputs in the last two
+        slots. The integrator supplies endpoints in the same triangle order.
+        """
         if node_counts is None:
             node_counts = torch.bincount(batch, minlength=cond.shape[0])
-        h, cu_seqlens, c = self.encode(a_embed, x, cond, batch, node_counts)
-        batch_size = cond.shape[0]
-        triu_edge_positions, full_to_triu = batched_triu_edge_layout(
+        h, cu_seqlens, c = self.encode(
+            a_embed, x, cond, batch, node_counts, projected=projected_tokens
+        )
+        batch_size = node_counts.shape[0]
+        condition_index = node_counts[batch] if condition_by_size else None
+        triu_edge_positions, full_to_triu = edge_layout or batched_triu_edge_layout(
             edge_index, batch, node_counts
         )
         dense_slot = (
             compute_dense_index(batch, batch_size, max_seqlen, node_counts)
-            if USE_DENSE_INDEX
+            if dense_index_enabled()
             else None
+        )
+        bias_edges, projected_tokens = self._bias_edges(e_embed, projected_tokens)
+        trim_padding, pack_bias = self._bias_layout(
+            h, edge_layout, max_seqlen, triangle_bias
         )
         pair_bias, atom_mask, distance_embed = self.pair_bias(
             x,
             edge_index,
-            e_embed,
+            bias_edges,
             batch,
             batch_size,
             max_seqlen,
@@ -629,32 +947,58 @@ class DiTBackbone(nn.Module):
             lengths=node_counts,
             dense_slot=dense_slot,
             triu_edge_positions=triu_edge_positions,
+            compact_embedding=edge_layout is not None,
+            canonical_triangle=triangle_bias,
+            projected_edges=projected_tokens,
+            **({"packed_squares": True} if pack_bias else {}),
         )
 
         for idx, block in enumerate(self.blocks):
+            if (triangle_bias or pack_bias) and self.pair_bias_mode == "scale":
+                bias, scale = pair_bias, block.geometry_scale
+            else:
+                bias, scale = self.block_bias(pair_bias, idx)
             h = block(
                 h,
                 c,
                 batch,
                 cu_seqlens,
                 max_seqlen,
-                pair_bias=self.pair_bias_for_layer(pair_bias, idx),
+                pair_bias=bias,
+                pair_bias_scale=scale,
                 atom_mask=atom_mask,
                 dense_slot=dense_slot,
+                condition_index=condition_index,
+                canonical_padding=lean_generation
+                or (
+                    trim_padding and bias is pair_bias and not block._forward_pre_hooks
+                ),
             )
+
+        pairs = e_embed if edge_layout is not None else e_embed[triu_edge_positions]
+        if defer_edges:
+            h = self.node_out(
+                self.final_layer(
+                    h, c, batch if condition_index is None else condition_index
+                )
+            )
+            return h, self.pos_out(h, x, batch, batch_size), pairs, distance_embed
 
         triu_edge_index = (
             edge_index[0][triu_edge_positions],
             edge_index[1][triu_edge_positions],
         )
+        node_layout = self._node_layout(h, pairs, node_counts, batch)
         outputs = self.decode(
             h,
             c,
             batch,
             x,
             triu_edge_index,
-            e_embed[triu_edge_positions],
+            pairs,
             distance_embed,
+            readout=readout,
+            node_layout=node_layout,
         )
         return *outputs, full_to_triu
 
@@ -708,6 +1052,9 @@ class DiTEmbedding(nn.Module):
         self,
         mols: ChemBatch,
         t: torch.Tensor,
+        *,
+        edge_positions: torch.Tensor | None = None,
+        count_limit: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Returns:
@@ -718,7 +1065,9 @@ class DiTEmbedding(nn.Module):
         a, e = mols.a, mols.e
 
         a_embed = self.atom_type_embedding(a)
-        e_embed = self.edge_type_embedding(e)
+        e_embed = self.edge_type_embedding(
+            e if edge_positions is None else e[edge_positions]
+        )
         if self.incident_bond_projection is not None:
             # Reuse the same edge embeddings supplied to attention and the
             # pair decoder. NO_BOND contributes nothing to the incident sum.
@@ -729,12 +1078,32 @@ class DiTEmbedding(nn.Module):
             incident.index_add_(0, mols.edge_index[0], bonded_embeddings)
             a_embed = a_embed + self.incident_bond_projection(incident)
 
-        t_embed = self.time_embedding(t)
-        n_embed = self.node_count_embedding(mols.num_nodes_per_graph)
+        return (
+            a_embed,
+            e_embed,
+            self.condition(mols.num_nodes_per_graph, t, count_limit),
+        )
+
+    def condition(self, counts, t, count_limit):
+        """Embed one row per graph or per distinct possible size."""
+        if count_limit is None:
+            t_embed = self.time_embedding(t)
+        else:
+            # The unconditional sampler advances every graph on the same grid.
+            # Its entire conditioning vector is a function of the atom count.
+            # A changing matrix height at 64 rows causes Inductor to compile
+            # another graph in the middle of a trajectory. Use one small table
+            # across that boundary and still allow larger molecules.
+            rows = count_limit + 1
+            if torch.compiler.is_compiling():
+                rows = max(128, rows)
+            counts = torch.arange(rows, device=counts.device)
+            t_embed = self.time_embedding(t[:1]).expand(rows, -1)
+        n_embed = self.node_count_embedding(counts)
 
         cond = torch.cat([t_embed, n_embed], dim=-1)
 
-        return a_embed, e_embed, cond
+        return cond
 
 
 # ---------------------------------------------------------------------------
@@ -742,7 +1111,17 @@ class DiTEmbedding(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-class DiTBackboneWithHeads(InsertionEdgePredictorMixin, nn.Module):
+def accepts_training_rows(forward):
+    """Mark a forward that honors both class_edges and insertion_rows.
+
+    Opt in on the method so subclasses overriding it keep dense predictions
+    unless their new implementation also forwards both selectors.
+    """
+    forward.accepts_training_rows = True
+    return forward
+
+
+class DiTBackboneWithHeads(InsertionEdgePredictorMixin, ScopedModule):
     """Full DiT Model: Embedding -> DiT Backbone -> Prediction Heads.
 
     This is the public model assembled by ``model=backbones/dit``.
@@ -817,13 +1196,192 @@ class DiTBackboneWithHeads(InsertionEdgePredictorMixin, nn.Module):
         """Embed molecular inputs and graph conditions; scalar tasks may extend this."""
         return self.embedding_backbone(mols_t, t)
 
+    @staticmethod
+    def _can_factor_edges(backbone):
+        """Only bypass the standard embedding projection for a compatible decoder."""
+        return (
+            fast_training()
+            and type(backbone) is DiTBackbone
+            and type(backbone.edge_output) is SymmetricEdgeDecoder
+            and type(backbone.pair_bias) is PairBias
+            and type(backbone.pair_bias.edge_to_hidden) is nn.Linear
+            and can_reuse_rows(backbone)
+            and can_reuse_rows(backbone.edge_output)
+            and can_reuse_rows(backbone.pair_bias)
+            and can_reuse_rows(backbone.pair_bias.edge_to_hidden)
+            and can_factor_projection(backbone.edge_output.output)
+        )
+
+    def _readout_options(
+        self, backbone, x, e_embed, edge_layout, class_edges, unique_class_edges
+    ):
+        options = {}
+        if (
+            TRITON_AVAILABLE
+            and unique_class_edges
+            and class_edges is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and isinstance(e_embed, tuple)
+            and e_embed[0].numel() > 0
+            and type(self.heads) is MultiHeadModule
+            and can_reuse_rows(self.heads)
+            and x.is_cuda
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        ):
+            readout = self.heads.bond_readout(
+                backbone.edge_output.output, edge_layout[1], class_edges
+            )
+            if readout is not None:
+                options["readout"] = readout
+        return options
+
+    def _embed_graph(self, mols, t, edge_cond=None, *, count_limit=None, factor=False):
+        """Select one token per pair before expanding it to a wide feature row."""
+        embedding = self.embedding_backbone
+        if (
+            fast_enabled()
+            and edge_cond is None
+            and type(self).embed_inputs is DiTBackboneWithHeads.embed_inputs
+            and "embed_inputs" not in self.__dict__
+            and type(embedding) is DiTEmbedding
+            and can_reuse_rows(embedding)
+            and embedding.incident_bond_projection is None
+            and type(embedding.edge_type_embedding) is Embedding
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_backward_hooks
+            and not nn.modules.module._global_backward_pre_hooks
+            and all(
+                can_reuse_rows(layer)
+                for layer in embedding.edge_type_embedding.modules()
+            )
+        ):
+            if self.training and hasattr(mols, "_training_upper"):
+                layout = mols._training_upper, mols._training_inverse
+            elif hasattr(mols, "_replay_layout"):
+                layout = mols._replay_layout
+            else:
+                layout = batched_triu_edge_layout(
+                    mols.edge_index, mols.batch, mols.num_nodes_per_graph
+                )
+            if factor and embedding.edge_type_embedding.emb.num_embeddings <= 64:
+                layer = embedding.edge_type_embedding
+                table = layer.projection(layer.emb.weight)
+                tokens = mols.e[layout[0]]
+                return (
+                    embedding.atom_type_embedding(mols.a),
+                    (tokens, table),
+                    embedding.condition(mols.num_nodes_per_graph, t, count_limit),
+                ), layout
+            return embedding(
+                mols, t, edge_positions=layout[0], count_limit=count_limit
+            ), layout
+        if count_limit is not None:
+            return embedding(mols, t, count_limit=count_limit), None
+        return self.embed_inputs(mols, t), None
+
+    def generation_tables(self):
+        """Project the small vocabularies once per trajectory, outside Dynamo.
+
+        The base encoder adds coordinates *after* the atom MLP. The edge
+        projection precedes the pair-specific atom and distance terms.
+        """
+        emb = self.embedding_backbone
+        if (
+            not fast_enabled()
+            or type(emb) is not DiTEmbedding
+            or type(self.backbone) is not DiTBackbone
+            or emb.incident_bond_projection is not None
+            or type(emb.atom_type_embedding) is not Embedding
+            or type(emb.edge_type_embedding) is not Embedding
+            or "embed_inputs" in self.__dict__
+            or "forward" in emb.__dict__
+            or self.training
+            or torch.is_grad_enabled()
+        ):
+            return None
+
+        def table(layer):
+            weight = layer.emb.weight
+            return layer(torch.arange(weight.size(0), device=weight.device))
+
+        atoms = self.backbone.input_proj(table(emb.atom_type_embedding))
+        edges = table(emb.edge_type_embedding)
+        tables = atoms, edges, self.backbone.pair_bias.edge_to_hidden(edges)
+        # A candidate batch can start with exactly as many edits as bond
+        # types. Keep fixed vocabulary sizes independent of dynamic graph
+        # and edit counts when Inductor traces the model and the decoder.
+        for values in tables:
+            torch._dynamo.mark_static(values)
+        return tables
+
+    def decode_edge_subset(
+        self, h, edge_features, distances, endpoints, subset, *, defer_types=False
+    ):
+        """Score candidate edits and return their type logits or shared features."""
+        if isinstance(edge_features, tuple):
+            tokens, table = edge_features
+            selected = tokens[subset]
+            bonds = (
+                (selected, table)
+                if fast_training()
+                and type(self.backbone.edge_output) is SymmetricEdgeDecoder
+                and can_reuse_rows(self.backbone.edge_output)
+                else table[selected]
+            )
+        else:
+            bonds = edge_features[subset]
+        features = self.backbone.edge_output(
+            h, (endpoints[0], endpoints[1]), bonds, distances[subset]
+        )
+        if defer_types:
+            return self.heads.project_one("do_sub_e_head", features).flatten(), features
+        out = self.heads.project_edges(features, h.shape[0])
+        return out["do_sub_e_head"].flatten(), out["edge_type_head"]
+
+    @accepts_training_rows
     def forward(
         self,
         mols_t: ChemBatch,
         t: torch.Tensor,
         max_seqlen: int | None = None,
+        *,
+        defer_edges: bool = False,
+        prune_generation: bool = False,
+        lean_generation: bool = False,
+        token_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        class_edges: torch.Tensor | None = None,
+        unique_class_edges: bool = False,
+        insertion_rows: torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        """Forward pass through Embedding -> DiT Backbone -> Heads."""
+        """Return all predictions unless an internal caller requests a subset.
+
+        With ``defer_edges``, the sampler gets decoder inputs instead of edge
+        logits. Pruned generation also defers insertion content and can share
+        conditioning across equal-size graphs when time is a broadcast view.
+        With independent adapters, ``class_edges`` returns class logits in
+        the requested order and edit logits in canonical pair order.
+        Only the supervised upper-triangle selector sets unique_class_edges.
+        ``insertion_rows`` selects supervised spawns in target order, including
+        repeats for mixture targets.
+        """
+        if token_tables is not None and not lean_generation:
+            raise ValueError("Token tables require lean generation")
+        if lean_generation and not prune_generation:
+            raise ValueError("Lean generation requires pruned sampling")
+        if prune_generation and not defer_edges:
+            raise ValueError("Pruned sampling requires deferred edge decoding")
+        if defer_edges and (
+            class_edges is not None
+            or insertion_rows is not None
+            or torch.is_grad_enabled()
+            or self.training
+        ):
+            raise ValueError(
+                "Deferred decoding requires inference without class labels"
+            )
         x, a, _c, _e, edge_index, batch = mols_t.unpack()
         # max_seqlen must be a precomputed Python int on the compiled (training)
         # path: computing it here reads segment_lengths -> .item()
@@ -832,11 +1390,37 @@ class DiTBackboneWithHeads(InsertionEdgePredictorMixin, nn.Module):
         if max_seqlen is None:
             max_seqlen = mols_t.max_seqlen
 
-        a_embed, e_embed, cond = self.embed_inputs(mols_t, t)
+        embedding = self.embedding_backbone
+        by_size = (
+            prune_generation
+            and t.stride(0) == 0
+            and type(self).embed_inputs is DiTBackboneWithHeads.embed_inputs
+            and "embed_inputs" not in self.__dict__
+            and type(embedding) is DiTEmbedding
+            and type(embedding.time_embedding) is TimeEmbedding
+            and type(embedding.node_count_embedding) is ExtrapolatableCountEmbedding
+        )
+        limit = max_seqlen if by_size else None
+        if token_tables is None:
+            factor = not defer_edges and self._can_factor_edges(self.backbone)
+            (a_embed, e_embed, cond), edge_layout = self._embed_graph(
+                mols_t, t, count_limit=limit, factor=factor
+            )
+        else:
+            atoms, bonds, projected = token_tables
+            edge_layout = batched_triu_edge_layout(
+                edge_index, batch, mols_t.num_nodes_per_graph
+            )
+            tokens = _e[edge_layout[0]]
+            a_embed, e_embed = atoms[a], projected[tokens]
+            cond = embedding.condition(mols_t.num_nodes_per_graph, t, limit)
 
         edge_index_tuple = (edge_index[0], edge_index[1])
+        options = self._readout_options(
+            self.backbone, x, e_embed, edge_layout, class_edges, unique_class_edges
+        )
 
-        h, x_out, e_out_triu, full_to_triu = self.backbone(
+        h, x_out, edges, layout_or_distances = self.backbone(
             a_embed,
             x,
             cond,
@@ -846,14 +1430,31 @@ class DiTBackboneWithHeads(InsertionEdgePredictorMixin, nn.Module):
             max_seqlen,
             atom_types=a,
             node_counts=mols_t.num_nodes_per_graph,
+            edge_layout=edge_layout,
+            defer_edges=defer_edges,
+            condition_by_size=by_size,
+            triangle_bias=prune_generation,
+            projected_tokens=token_tables is not None,
+            lean_generation=lean_generation,
+            **options,
         )
 
-        return self._assemble_outputs(
+        outputs = self._assemble_outputs(
             h,
             x_out,
-            e_out_triu,
-            full_to_triu,
+            None if defer_edges else edges,
+            None if defer_edges else layout_or_distances,
             x,
             batch,
             edge_index_tuple,
+            class_edges=class_edges,
+            defer_insertions=prune_generation,
+            defer_charge=lean_generation,
+            insertion_rows=insertion_rows,
         )
+        if defer_edges:
+            inputs = edges if token_tables is None else (tokens, bonds)
+            outputs["edge_inputs"] = (inputs, layout_or_distances)
+        if prune_generation:
+            outputs["edge_layout"] = edge_layout
+        return outputs

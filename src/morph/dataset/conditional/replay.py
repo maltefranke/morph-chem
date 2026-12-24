@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 
 import hydra
 import torch
@@ -12,7 +13,11 @@ from morph.dataset.core.flow_matching_wrapper import (
     FlowMatchingDatasetWrapper,
     worker_init_fn,
 )
-from morph.dataset.core.lightning_datamodule import LightningDataModule
+from morph.dataset.core.lightning_datamodule import (
+    LightningDataModule,
+    _collate_training_inputs,
+)
+from morph.performance import active_preset, with_performance
 
 
 class ReplayDataset(Dataset):
@@ -157,9 +162,14 @@ class ReplayLightningDataModule(LightningDataModule):
             rank=torch.distributed.get_rank() if distributed else 0,
         )
 
+    @with_performance
     def train_dataloader(self):
         """Use replay sampling with Lightning's sampler replacement disabled."""
         nw = self.num_workers.train
+        collate = self.train_collate_fn
+        if active_preset() == "training":
+            # Preserve task-specific masks and empty contexts before packing pairs.
+            collate = partial(_collate_training_inputs, collate_fn=collate)
         return DataLoader(
             self.train_dataset,
             sampler=self._replay_sampler(),
@@ -168,8 +178,8 @@ class ReplayLightningDataModule(LightningDataModule):
             persistent_workers=nw > 0,
             pin_memory=True,
             drop_last=True,
-            collate_fn=self.train_collate_fn,
-            worker_init_fn=worker_init_fn,
+            collate_fn=collate,
+            worker_init_fn=partial(worker_init_fn, performance=self._performance),
             prefetch_factor=self.train_prefetch_factor if nw > 0 else None,
         )
 

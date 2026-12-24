@@ -1,20 +1,19 @@
-# Private compiler configuration is loaded only when compilation is enabled.
-# ruff: noqa: PLC0415
-
 """Model setup: compile, EMA, forward.
 
 Mixin split out of :class:`morph.model.lightning.base.LightningModuleRates`.
 """
 
-import os
-
 import torch
 
+from morph.model.layers import TRITON_AVAILABLE
 from morph.model.layers.attention import fix_efficient_attention_bias_metadata
+from morph.native import prepare_native
+from morph.performance import active_preset, option, with_performance
 from morph.utils.checkpoints import canonicalize_state_dict, state_dict_for_module
 
 
 class SetupMixin:
+    @with_performance
     def compile(self):
         """Compile current and EMA models in place, unless MORPH_COMPILE=0.
 
@@ -24,29 +23,15 @@ class SetupMixin:
         """
         if self.is_compiled:
             return
-        if os.environ.get("MORPH_COMPILE", "1") == "0":
-            print("Model compilation disabled (MORPH_COMPILE=0).")
+        if option("COMPILE", "1") == "0" or (
+            active_preset() in ("training", "generation") and not TRITON_AVAILABLE
+        ):
+            print("Model compilation disabled.")
             return
         print("Compiling current and EMA models (lazy; MORPH_COMPILE=0 disables).")
-        fix_efficient_attention_bias_metadata()
-        # PyTorch 2.9's DDP graph partitioner can lose FakeTensor metadata on
-        # recompilation after validation. Keep this workaround opt-in.
-        import torch._dynamo.config as dynamo_config
-
-        if os.environ.get("MORPH_COMPILE_DDP_OPTIMIZER") == "0":
-            dynamo_config.optimize_ddp = False
-            print("DDP compiler graph splitting disabled.")
-        if os.environ.get("MORPH_COMPILE_FALLBACK") == "1":
-            dynamo_config.suppress_errors = True
-            print("Compiler errors will warn and fall back to eager execution.")
-        # Per-loss grad-norm logging calls torch.autograd.grad(..., retain_graph=True)
-        # before the main backward. torch.compile's donated-buffer optimization frees
-        # activations after the first backward and rejects any subsequent one, so
-        # disable it when grad-norm tracking is active.
-        if self.log_grad_norms_every_n_steps > 0:
-            import torch._functorch.config as _functorch_config
-
-            _functorch_config.donated_buffer = False
+        prepare_native()
+        if active_preset() != "generation":
+            fix_efficient_attention_bias_metadata()
         for model in (self.model, self.model_ema):
             if model is not None:
                 model.compile(dynamic=True)
@@ -132,6 +117,10 @@ class SetupMixin:
             if ema_buffers:
                 torch._foreach_copy_(ema_buffers, model_buffers)
 
+        if active_preset() == "training" and model_params and model_params[0].is_cuda:
+            # A Python float makes Lightning copy a pageable host scalar to CUDA
+            # and wait for the stream. A device fill stays asynchronous.
+            ema_decay = model_params[0].new_full((), ema_decay, dtype=torch.float32)
         self.log(
             "ema/decay",
             ema_decay,
@@ -140,6 +129,7 @@ class SetupMixin:
             prog_bar=False,
         )
 
+    @with_performance
     def forward(self, *args, **kwargs):
         """Forward through the trainable model."""
         return self.model(*args, **kwargs)

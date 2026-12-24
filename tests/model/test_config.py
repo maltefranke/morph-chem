@@ -1,5 +1,7 @@
 """Config regression tests."""
 
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -9,7 +11,30 @@ from pytorch_lightning.plugins.environments import LightningEnvironment
 from pytorch_lightning.strategies import DDPStrategy
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
 
-from morph.utils.run_config import build_trainer
+from morph.utils.run_config import bootstrap_run_id, build_trainer
+
+
+def test_bootstrap_run_id_for_single_process(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.delenv("MORPH_RUN_ID", raising=False)
+    monkeypatch.delenv("WANDB_RUN_ID", raising=False)
+    bootstrap_run_id()
+    rid = os.environ["MORPH_RUN_ID"]
+    assert re.fullmatch("[a-z0-9]{8}", rid)
+    assert os.environ["WANDB_RUN_ID"] == rid
+    bootstrap_run_id()
+    assert os.environ["MORPH_RUN_ID"] == rid
+
+
+def test_bootstrap_run_id_for_multiple_processes(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.delenv("MORPH_RUN_ID", raising=False)
+    monkeypatch.delenv("WANDB_RUN_ID", raising=False)
+    with pytest.raises(RuntimeError, match="MORPH_RUN_ID"):
+        bootstrap_run_id()
+    monkeypatch.setenv("MORPH_RUN_ID", "shared-id")
+    bootstrap_run_id()
+    assert os.environ["WANDB_RUN_ID"] == "shared-id"
 
 
 @pytest.mark.parametrize(
@@ -90,6 +115,45 @@ def test_trainer_preserves_ddp_launch_preset_and_custom_strategy():
     trainer = build_trainer(strategy=custom, **options)
     assert trainer.strategy is custom
     assert trainer.strategy._ddp_kwargs["broadcast_buffers"] is True
+
+
+def test_cuda_preset_only_changes_the_accelerator():
+    config_dir = Path(__file__).parents[2] / "configs"
+    with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
+        baseline = compose(config_name="default")
+        gpu = compose(config_name="default", overrides=["trainer=cuda"])
+    assert gpu.trainer.trainer.accelerator == "cuda"
+    baseline.trainer.trainer.accelerator = "cuda"
+    assert gpu.trainer == baseline.trainer
+
+
+@pytest.mark.parametrize(
+    ("preset", "override", "expected"),
+    [
+        (None, None, "warn"),
+        ("off", None, "warn"),
+        ("generation", None, "warn"),
+        ("tfpo", None, "warn"),
+        ("training", None, False),
+        ("training", "true", True),
+        ("training", "warn", "warn"),
+        ("off", "false", False),
+    ],
+)
+def test_performance_preset_determinism(monkeypatch, preset, override, expected):
+    if preset is None:
+        monkeypatch.delenv("MORPH_PERFORMANCE", raising=False)
+    else:
+        monkeypatch.setenv("MORPH_PERFORMANCE", preset)
+    overrides = ["trainer=cuda"]
+    if override is not None:
+        overrides.append(f"trainer.trainer.deterministic={override}")
+    config_dir = Path(__file__).parents[2] / "configs"
+    with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
+        config = compose(config_name="default", overrides=overrides)
+    trainer = OmegaConf.to_container(config.trainer.trainer, resolve=True)
+    assert trainer["deterministic"] == expected
+    assert type(trainer["deterministic"]) is type(expected)
 
 
 def test_default_config_resolves_only_first_class_dit():

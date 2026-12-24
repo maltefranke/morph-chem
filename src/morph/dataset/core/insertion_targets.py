@@ -7,6 +7,8 @@ from itertools import accumulate
 
 import torch
 
+from morph.native import cpu_enabled
+
 
 class _TensorRecord:
     """Tensor operations shared by the nested insertion records."""
@@ -130,6 +132,11 @@ def collate_insertion_targets(
     def cat(records, name, offsets=None):
         values = [getattr(record, name) for record in records]
         if offsets is not None:
+            if cpu_enabled() and all(
+                v.device.type == "cpu" and v.dtype == torch.long and v.ndim == 1
+                for v in values
+            ):
+                return torch.ops.morph_native.cat_offsets(values, offsets)
             values = [
                 value + offset for value, offset in zip(values, offsets, strict=True)
             ]

@@ -14,14 +14,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from morph.model.backbones.conditional_dit import ConditionalDiTBackboneWithHeads
+from morph.model.backbones.dit import accepts_training_rows
 
 if TYPE_CHECKING:
     import torch
 
     from morph.dataset.core.atomic_data import ChemBatch
+    from morph.model.backbones.conditional_dit import PackedContext
 
 # Conditioning inputs threaded from ``forward`` into ``super().forward``.
-CondPorts = dict[str, "torch.Tensor | None"]
+CondPorts = dict[
+    str, "torch.Tensor | PackedContext | tuple[torch.Tensor, torch.Tensor] | None"
+]
 
 
 class ConditioningDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
@@ -45,6 +49,7 @@ class ConditioningDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
         """
         return cond
 
+    @accepts_training_rows
     def forward(
         self,
         mols_t: ChemBatch,
@@ -57,6 +62,9 @@ class ConditioningDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
         max_seqlen: int | None = None,
         force_uncond: bool = False,
         graph_cond: torch.Tensor | None = None,
+        *,
+        class_edges: torch.Tensor | None = None,
+        insertion_rows: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Encode task context and run the conditional DiT with its heads.
 
@@ -80,5 +88,7 @@ class ConditioningDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
             mols_t,
             t,
             max_seqlen=max_seqlen,
+            class_edges=class_edges,
+            insertion_rows=insertion_rows,
             **cond,
         )

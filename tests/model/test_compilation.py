@@ -7,6 +7,7 @@ import torch
 import torch._dynamo.config as dynamo_config
 
 from morph.model.lightning._setup import SetupMixin
+from morph.utils.run_config import compiler_settings
 
 
 def test_compilation_preserves_both_live_models_and_checkpoint_keys(monkeypatch):
@@ -124,20 +125,25 @@ def test_compiler_failure_falls_back_without_changing_gradients(monkeypatch):
     module = Harness()
     reference = copy.deepcopy(module.model)
     module.compile()
-    assert dynamo_config.optimize_ddp is False
-    assert dynamo_config.suppress_errors is True
-    for n in (3, 7, 2):
-        x = torch.randn(n, 3)
-        module.model.zero_grad()
-        reference.zero_grad()
-        actual, expected = module.model(x), reference(x)
-        torch.testing.assert_close(actual, expected)
-        actual.square().sum().backward()
-        expected.square().sum().backward()
-        for p, q in zip(module.model.parameters(), reference.parameters(), strict=True):
-            torch.testing.assert_close(p.grad, q.grad)
-        with torch.inference_mode():
-            torch.testing.assert_close(module.model_ema(x), reference(x))
+    with compiler_settings(module):
+        assert dynamo_config.optimize_ddp is False
+        assert dynamo_config.suppress_errors is True
+        for n in (3, 7, 2):
+            x = torch.randn(n, 3)
+            module.model.zero_grad()
+            reference.zero_grad()
+            actual, expected = module.model(x), reference(x)
+            torch.testing.assert_close(actual, expected)
+            actual.square().sum().backward()
+            expected.square().sum().backward()
+            for p, q in zip(
+                module.model.parameters(), reference.parameters(), strict=True
+            ):
+                torch.testing.assert_close(p.grad, q.grad)
+            with torch.inference_mode():
+                torch.testing.assert_close(module.model_ema(x), reference(x))
+    assert dynamo_config.optimize_ddp is True
+    assert dynamo_config.suppress_errors is False
 
 
 @pytest.mark.parametrize("accumulation", [1, 2, 4])

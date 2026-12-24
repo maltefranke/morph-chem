@@ -1,0 +1,14 @@
+# Dependencies for pocket scoring with Python 3.11.
+# Keep this CPU environment separate from the Python 3.13 GPU/model environment.
+vina==1.2.7
+meeko==0.7.1
+pdb2pqr==3.7.1
+autodocktools-py3 @ git+https://github.com/Valdes-Tresanco-MS/AutoDockTools_py3@a62a5d98116f1590183b58a9ad732b997cf2579c
+rdkit==2025.9.6
+posebusters==0.6.5
+gemmi==0.7.5
+numpy==2.4.2
+scipy==1.17.1
+pandas==3.0.1
+biopython==1.87
+PyYAML==6.0.3

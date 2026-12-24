@@ -29,10 +29,47 @@ from morph.flow_matching.schedules import (
     KappaSchedule,
     SmoothstepSchedule,
 )
+from morph.native import cpu_enabled
 from morph.utils.graph_math import complete_graph_layout
 
 if TYPE_CHECKING:
     from morph.dataset.core.vocab import Distributions
+
+
+def _interpolation_rows(is_aux_s, is_aux_t, tau_del, tau_ins, t_del, t_ins):
+    """Compute edit masks and reuse the same compact rows for every feature."""
+    if (
+        cpu_enabled()
+        and is_aux_s.device.type == "cpu"
+        and is_aux_s.dtype == is_aux_t.dtype == torch.bool
+        and tau_del.dtype == tau_ins.dtype == torch.float32
+        and isinstance(t_del, torch.Tensor)
+        and isinstance(t_ins, torch.Tensor)
+        and t_del.dtype == t_ins.dtype == torch.float32
+        and t_del.ndim == t_ins.ndim == 0
+        and t_del.device.type == t_ins.device.type == "cpu"
+    ):
+        return torch.ops.morph_native.interpolation_rows(
+            is_aux_s, is_aux_t, tau_del, tau_ins, float(t_del), float(t_ins)
+        )
+
+    matched = ((~is_aux_s) & (~is_aux_t)).squeeze(-1)
+    is_del = ((~is_aux_s) & is_aux_t).squeeze(-1)
+    is_ins = (is_aux_s & (~is_aux_t)).squeeze(-1)
+    deleting = is_del & (t_del < tau_del).squeeze(-1)
+    inserting = is_ins & (t_ins > tau_ins).squeeze(-1)
+    future = is_ins & (t_ins <= tau_ins).squeeze(-1)
+    present = matched | deleting | inserting
+    return (
+        matched,
+        deleting,
+        inserting,
+        present,
+        present.nonzero(as_tuple=True)[0],
+        deleting.nonzero(as_tuple=True)[0],
+        inserting.nonzero(as_tuple=True)[0],
+        future.nonzero(as_tuple=True)[0],
+    )
 
 
 def existing_graph_layout(mask_exists, full_edge_index):
@@ -81,6 +118,15 @@ def _nearest_insertion_per_node(spawn_node_idx, spawn_dist, num_nodes):
     nearest_node_idx = torch.nonzero(has_ins, as_tuple=False).squeeze(1)
     nearest_ins_idx = order[earliest[nearest_node_idx]]
     return nearest_node_idx, nearest_ins_idx
+
+
+def _same_smoothstep(first, second):
+    """Hydra constructs distinct instances even for identical smoothstep schedules."""
+    return (
+        type(first) is SmoothstepSchedule
+        and type(second) is SmoothstepSchedule
+        and first.shift == second.shift
+    )
 
 
 class Interpolator:
@@ -204,6 +250,15 @@ class Interpolator:
     def _extract_triu_feats(edge_index, e, n, triu_rows):
         if e is None or e.numel() == 0:
             return triu_rows.new_zeros(triu_rows.shape)
+        if (
+            cpu_enabled()
+            and e.device.type == "cpu"
+            and isinstance(edge_index, torch.Tensor)
+            and edge_index.device.type == "cpu"
+            and edge_index.dtype == e.dtype == torch.long
+            and e.ndim == 1
+        ):
+            return torch.ops.morph_native.extract_triu_tokens(edge_index, e, n)
         out = e.new_zeros((triu_rows.shape[0],))
         row, col = edge_index[0], edge_index[1]
         upper = row < col
@@ -287,43 +342,70 @@ class Interpolator:
         t_e = target.edge_types
 
         # ===== 2. Masks =====
-        is_sub = ((~is_aux_s) & (~is_aux_t)).squeeze(-1)
-        is_del = ((~is_aux_s) & (is_aux_t)).squeeze(-1)
-        is_ins = ((is_aux_s) & (~is_aux_t)).squeeze(-1)
-
-        t_kappa, inst_rate_sub = self.sub_schedule.kappa_and_rate(t_i)
-        if self.sub_e_schedule is self.sub_schedule:
+        if (
+            cpu_enabled()
+            and device.type == "cpu"
+            and t_i.dtype == torch.float32
+            and not t_i.requires_grad
+            and t_i.ndim == 0
+            and _same_smoothstep(self.sub_e_schedule, self.sub_schedule)
+            and _same_smoothstep(self.ins_schedule, self.del_schedule)
+            and isinstance(self.sub_schedule.shift, float)
+            and isinstance(self.del_schedule.shift, float)
+        ):
+            t_kappa, inst_rate_sub, t_del, inst_rate_del = (
+                torch.ops.morph_native.smoothstep_rates(
+                    t_i,
+                    self.sub_schedule.shift,
+                    self.del_schedule.shift,
+                )
+            )
             t_kappa_e, inst_rate_sub_e = t_kappa, inst_rate_sub
+            t_ins, inst_rate_ins = t_del, inst_rate_del
+            tau_del = torch.rand(n, 1, device=device)
+            tau_ins = torch.rand(n, 1, device=device)
         else:
-            t_kappa_e, inst_rate_sub_e = self.sub_e_schedule.kappa_and_rate(t_i)
+            t_kappa, inst_rate_sub = self.sub_schedule.kappa_and_rate(t_i)
+            if self.sub_e_schedule is self.sub_schedule or _same_smoothstep(
+                self.sub_e_schedule, self.sub_schedule
+            ):
+                t_kappa_e, inst_rate_sub_e = t_kappa, inst_rate_sub
+            else:
+                t_kappa_e, inst_rate_sub_e = self.sub_e_schedule.kappa_and_rate(t_i)
+            tau_del = torch.rand(n, 1, device=device)
+            t_del, inst_rate_del = self.del_schedule.kappa_and_rate(t_i)
+            tau_ins = torch.rand(n, 1, device=device)
+            if _same_smoothstep(self.ins_schedule, self.del_schedule):
+                t_ins, inst_rate_ins = t_del, inst_rate_del
+            else:
+                t_ins, inst_rate_ins = self.ins_schedule.kappa_and_rate(t_i)
 
-        tau_del = torch.rand(n, 1, device=device)
-        t_del, inst_rate_del = self.del_schedule.kappa_and_rate(t_i)
-
-        tau_ins = torch.rand(n, 1, device=device)
-        t_ins, inst_rate_ins = self.ins_schedule.kappa_and_rate(t_i)
-
-        mask_keep_sub = is_sub
-        mask_keep_del = is_del & (t_del < tau_del).squeeze(-1)
-        mask_keep_ins = is_ins & (t_ins > tau_ins).squeeze(-1)
-        mask_future_ins = is_ins & (t_ins <= tau_ins).squeeze(-1)
-        mask_exists = mask_keep_sub | mask_keep_del | mask_keep_ins
+        (
+            is_sub,
+            mask_keep_del,
+            mask_keep_ins,
+            mask_exists,
+            present,
+            deleting,
+            inserting,
+            future,
+        ) = _interpolation_rows(is_aux_s, is_aux_t, tau_del, tau_ins, t_del, t_ins)
 
         # A. Deletions freeze at source
-        if mask_keep_del.any():
-            xt[mask_keep_del] = xs[mask_keep_del]
-            at[mask_keep_del] = as_[mask_keep_del]
-            ct[mask_keep_del] = cs[mask_keep_del]
+        if deleting.numel():
+            xt.index_copy_(0, deleting, xs.index_select(0, deleting))
+            at.index_copy_(0, deleting, as_.index_select(0, deleting))
+            ct.index_copy_(0, deleting, cs.index_select(0, deleting))
 
         # B. Insertions jump to target with noise
-        if mask_keep_ins.any():
-            n_ins = int(mask_keep_ins.sum())
-            xs[mask_keep_ins] = (
-                xt[mask_keep_ins]
+        n_ins = inserting.numel()
+        if n_ins:
+            xs[inserting] = (
+                xt.index_select(0, inserting)
                 + torch.randn(n_ins, xs.shape[-1], device=device) * self.ins_noise_scale
             )
-            as_[mask_keep_ins] = self._cat_atom.sample((n_ins,)).to(device)
-            cs[mask_keep_ins] = self._cat_charge.sample((n_ins,)).to(device)
+            as_[inserting] = self._cat_atom.sample((n_ins,)).to(device)
+            cs[inserting] = self._cat_charge.sample((n_ins,)).to(device)
 
         # C. Edge handling on the upper triangle over the N aligned nodes
         full_edge_index, triu_rows, triu_cols, full_to_triu = complete_graph_layout(
@@ -333,17 +415,26 @@ class Interpolator:
         e0_triu = self._extract_triu_feats(s_edge_index, s_e, n, triu_rows)
         e1_triu = self._extract_triu_feats(t_edge_index, t_e, n, triu_rows)
 
-        edge_has_del = mask_keep_del[triu_rows] | mask_keep_del[triu_cols]
-        edge_has_ins = mask_keep_ins[triu_rows] | mask_keep_ins[triu_cols]
-        edge_mask_del = edge_has_del & ~edge_has_ins
-        edge_mask_ins = edge_has_ins & ~edge_has_del
-
-        if edge_mask_del.any():
-            e1_triu[edge_mask_del] = e0_triu[edge_mask_del]
-        if edge_mask_ins.any():
-            n_edges_ins = int(edge_mask_ins.sum())
+        if (
+            cpu_enabled()
+            and device.type == "cpu"
+            and e0_triu.dtype == e1_triu.dtype == torch.long
+        ):
+            insertion_pairs = torch.ops.morph_native.prepare_bond_edits(
+                mask_keep_del, mask_keep_ins, e0_triu, e1_triu
+            )
+            n_edges_ins = insertion_pairs.numel()
+        else:
+            edge_has_del = mask_keep_del[triu_rows] | mask_keep_del[triu_cols]
+            edge_has_ins = mask_keep_ins[triu_rows] | mask_keep_ins[triu_cols]
+            edge_mask_del = edge_has_del & ~edge_has_ins
+            insertion_pairs = edge_has_ins & ~edge_has_del
+            if edge_mask_del.any():
+                e1_triu[edge_mask_del] = e0_triu[edge_mask_del]
+            n_edges_ins = int(insertion_pairs.sum())
+        if n_edges_ins:
             rand_edges = self._cat_edge.sample((n_edges_ins,)).to(device)
-            e0_triu[edge_mask_ins] = rand_edges.to(dtype=e0_triu.dtype)
+            e0_triu[insertion_pairs] = rand_edges.to(dtype=e0_triu.dtype)
 
         # D. Interpolate (positions, then discrete attrs -- order preserved)
         x_t = self.interpolate_continuous(xs, xt, t_i)
@@ -371,7 +462,7 @@ class Interpolator:
             # Keep the clean endpoint and derive the usual edit labels below
             # from the corrupted input. Source-only deletion nodes have frozen
             # targets and masked type losses, so do not corrupt them.
-            eligible_atoms = mask_keep_sub | mask_keep_ins
+            eligible_atoms = is_sub | mask_keep_ins
             if scaffold_pairs is not None:
                 # Scaffold nodes occupy the leading aligned slots; their atom
                 # types and internal bonds cannot change during generation.
@@ -392,70 +483,114 @@ class Interpolator:
             )
 
         # E. Both states share the cached complete topology.
-        interp_e = e_t[full_to_triu]
-        target_e = e1_triu[full_to_triu]
-        target_full = ChemAtomicData(
-            positions=xt,
-            atom_types=at,
-            charge_types=ct,
-            neighbor_list=full_edge_index.t().contiguous(),
-            edge_types=target_e,
+        native_edges = (
+            cpu_enabled()
+            and device.type == "cpu"
+            and e_t.dtype == e1_triu.dtype == torch.long
         )
+        n_scaffold = len(scaffold_pairs) if scaffold_pairs else 0
+        target_full = ChemAtomicData(positions=xt, atom_types=at, charge_types=ct)
+        # Site-constrained parent assignment reads the full clean topology.
+        # The native bond builders otherwise read directly from the triangle.
+        if not native_edges or (
+            self.insertion_assignment == "substituent" and n_scaffold
+        ):
+            target_full.neighbor_list = full_edge_index.t().contiguous()
+            target_full.edge_types = e1_triu[full_to_triu]
 
-        node_map_exists, neighbor_list, edge_exists = existing_graph_layout(
-            mask_exists, full_edge_index
-        )
+        if native_edges:
+            node_map_exists, neighbor_list, interp_edges, target_edges = (
+                torch.ops.morph_native.interpolation_edges(mask_exists, e_t, e1_triu)
+            )
+        else:
+            node_map_exists, neighbor_list, edge_exists = existing_graph_layout(
+                mask_exists, full_edge_index
+            )
+            interp_edges = e_t[full_to_triu][edge_exists]
+            target_edges = target_full.edge_types[edge_exists]
 
         interp_state = ChemAtomicData(
-            positions=x_t[mask_exists],
-            atom_types=a_t[mask_exists],
-            charge_types=c_t[mask_exists],
+            positions=x_t.index_select(0, present),
+            atom_types=a_t.index_select(0, present),
+            charge_types=c_t.index_select(0, present),
             neighbor_list=neighbor_list,
-            edge_types=interp_e[edge_exists],
-            is_auxiliary=(is_aux_s | is_aux_t)[mask_exists],
+            edge_types=interp_edges,
+            is_auxiliary=(is_aux_s | is_aux_t).index_select(0, present),
         )
         target_state = ChemAtomicData(
-            positions=xt[mask_exists],
-            atom_types=at[mask_exists],
-            charge_types=ct[mask_exists],
+            positions=xt.index_select(0, present),
+            atom_types=at.index_select(0, present),
+            charge_types=ct.index_select(0, present),
             neighbor_list=neighbor_list.clone(),
-            edge_types=target_e[edge_exists],
+            edge_types=target_edges,
         )
 
         # F. Spawn logic + insertion supervision (local indices)
         ins_targets = self._build_insertion_targets(
             interp_state,
             target_full,
-            mask_future_ins.nonzero(as_tuple=True)[0],
+            future,
             node_map_exists,
-            n_scaffold=len(scaffold_pairs) if scaffold_pairs else 0,
+            n_scaffold=n_scaffold,
+            target_triu=e1_triu if native_edges else None,
         )
 
         # G. Rate targets
-        ins_counts = torch.bincount(
-            ins_targets.spawn_node_idx, minlength=interp_state.num_nodes
-        ).to(dtype=interp_state.positions.dtype)
+        rates = inst_rate_ins, inst_rate_del, inst_rate_sub, inst_rate_sub_e
+        if (
+            native_edges
+            and torch.get_default_dtype() == torch.float32
+            and interp_state.positions.dtype == torch.float32
+            and interp_state.atom_types.ndim == target_state.atom_types.ndim == 1
+            and interp_state.atom_types.dtype
+            == target_state.atom_types.dtype
+            == torch.long
+            and all(
+                isinstance(rate, torch.Tensor)
+                and rate.dtype == torch.float32
+                and rate.ndim == 0
+                and rate.device.type == "cpu"
+                and not rate.requires_grad
+                for rate in rates
+            )
+        ):
+            counts, ins_rate, del_rate, atom_rate, edge_rate = (
+                torch.ops.morph_native.training_rates(
+                    ins_targets.spawn_node_idx,
+                    mask_keep_del,
+                    present,
+                    interp_state.atom_types,
+                    target_state.atom_types,
+                    interp_edges,
+                    target_edges,
+                    *rates,
+                )
+            )
+        else:
+            counts = torch.bincount(
+                ins_targets.spawn_node_idx, minlength=interp_state.num_nodes
+            ).to(dtype=interp_state.positions.dtype)
+            ins_rate = counts * inst_rate_ins
+            node_del_rate_target = torch.zeros((n,), device=device)
+            node_del_rate_target[deleting] = inst_rate_del
+            del_rate = node_del_rate_target.index_select(0, present)
+            atom_rate = (
+                interp_state.atom_types != target_state.atom_types
+            ).int() * inst_rate_sub
+            edge_rate = (interp_edges != target_edges).int() * inst_rate_sub_e
 
-        node_del_rate_target = torch.zeros((n,), device=device)
-        node_del_rate_target[mask_keep_del] = inst_rate_del
-
-        interp_state.add_node_property("lambda_ins", ins_counts * inst_rate_ins)
-        interp_state.add_node_property("n_ins", ins_counts)
-        interp_state.add_node_property("lambda_del", node_del_rate_target[mask_exists])
-        interp_state.add_node_property(
-            "lambda_a_sub",
-            (interp_state.atom_types != target_state.atom_types).int() * inst_rate_sub,
-        )
-        interp_state.add_edge_property(
-            "lambda_e_sub",
-            (interp_state.edge_types != target_state.edge_types).int()
-            * inst_rate_sub_e,
+        interp_state.add_node_property("lambda_ins", ins_rate)
+        interp_state.add_node_property("n_ins", counts)
+        interp_state.add_node_property("lambda_del", del_rate)
+        interp_state.add_node_property("lambda_a_sub", atom_rate)
+        interp_state.add_edge_property("lambda_e_sub", edge_rate)
+        interp_state.add_system_property(
+            "n_ins_missing",
+            torch.full((1,), future.numel(), device=device, dtype=torch.float32),
         )
         interp_state.add_system_property(
-            "n_ins_missing", mask_future_ins.sum().float().reshape(1)
-        )
-        interp_state.add_system_property(
-            "n_del_missing", mask_keep_del.sum().float().reshape(1)
+            "n_del_missing",
+            torch.full((1,), deleting.numel(), device=device, dtype=torch.float32),
         )
 
         # H. Coordinate centering (ZCoM in the active frame)
@@ -484,6 +619,7 @@ class Interpolator:
         orig_to_interp,
         *,
         n_scaffold=0,
+        target_triu=None,
     ) -> InsertionTargets:
         """Spawn-node assignment and insertion-bond supervision (local indices)."""
         num_interp = interp_state.num_nodes
@@ -503,17 +639,52 @@ class Interpolator:
                 target_full, n_scaffold, future_indices, orig_to_interp
             )
             dist_to_interp = dist_to_interp.masked_fill(~candidates, float("inf"))
-        spawn_node_idx = dist_to_interp.argmin(dim=1)
-        # One-to-one inverse: each spawn node's single nearest insertion (used by
-        # the unimodal insertion head).
-        spawn_dist = dist_to_interp.gather(1, spawn_node_idx.unsqueeze(1)).squeeze(1)
-        nearest_node_idx, nearest_ins_idx = _nearest_insertion_per_node(
-            spawn_node_idx, spawn_dist, num_interp
+        # Invert the spawn map for the unimodal insertion head.
+        if (
+            cpu_enabled()
+            and dist_to_interp.device.type == "cpu"
+            and dist_to_interp.dtype == torch.float32
+        ):
+            spawn_node_idx, nearest_node_idx, nearest_ins_idx = (
+                torch.ops.morph_native.insertion_parents(dist_to_interp)
+            )
+        else:
+            spawn_node_idx = dist_to_interp.argmin(dim=1)
+            spawn_dist = dist_to_interp.gather(1, spawn_node_idx.unsqueeze(1)).squeeze(
+                1
+            )
+            nearest_node_idx, nearest_ins_idx = _nearest_insertion_per_node(
+                spawn_node_idx, spawn_dist, num_interp
+            )
+
+        if target_triu is None:
+            bonds_to_existing, bonds_between_inserted = self._insertion_bonds(
+                target_full, future_indices, orig_to_interp, spawn_node_idx
+            )
+        else:
+            existing, between = torch.ops.morph_native.insertion_bonds(
+                future_indices, orig_to_interp, spawn_node_idx, target_triu
+            )
+            bonds_to_existing = BondsToExisting(*existing.unbind())
+            bonds_between_inserted = BondsBetweenInserted(*between.unbind())
+
+        return InsertionTargets(
+            positions=pos,
+            atom_types=atoms,
+            charge_types=charges,
+            spawn_node_idx=spawn_node_idx,
+            bonds_to_existing=bonds_to_existing,
+            bonds_between_inserted=bonds_between_inserted,
+            nearest_node_idx=nearest_node_idx,
+            nearest_ins_idx=nearest_ins_idx,
         )
 
+    @staticmethod
+    def _insertion_bonds(target_full, future_indices, orig_to_interp, spawn_node_idx):
+        """Read supervised bonds from the directed target graph."""
         orig_to_ins = torch.full_like(orig_to_interp, -1)
         orig_to_ins[future_indices] = torch.arange(
-            num_inserted, device=target_full.device
+            future_indices.numel(), device=target_full.device
         )
 
         # Classify each (directed) target edge by its endpoints. Boolean indexing
@@ -548,13 +719,4 @@ class Interpolator:
             bond_type=target_full.edge_types[between][upper],
         )
 
-        return InsertionTargets(
-            positions=pos,
-            atom_types=atoms,
-            charge_types=charges,
-            spawn_node_idx=spawn_node_idx,
-            bonds_to_existing=bonds_to_existing,
-            bonds_between_inserted=bonds_between_inserted,
-            nearest_node_idx=nearest_node_idx,
-            nearest_ins_idx=nearest_ins_idx,
-        )
+        return bonds_to_existing, bonds_between_inserted

@@ -122,6 +122,11 @@ class ScaffoldConditionalDiTBackboneWithHeads(ConditioningDiTBackboneWithHeads):
                 cond_tokens.shape[1],
                 cond_tokens.shape[0],
             )
+        # At t=0 every atom is retained, so the key and query widths coincide.
+        # Dynamo must keep the scaffold width independent as the ligand grows.
+        for tensor in (cond_tokens, cond_token_mask, cond_token_attn_bias):
+            if tensor is not None:
+                torch._dynamo.maybe_mark_dynamic(tensor, 1)
         return cond_tokens, cond_token_mask, cond_token_attn_bias
 
     def _build_conditioning(

@@ -39,10 +39,15 @@ from morph.flow_matching.sampling_step import (
     InsertionStepTrace,
     IntegrationStepTrace,
     ScheduleStepMasses,
+    euler_position_mean,
     node_edit_probabilities,
 )
 from morph.flow_matching.schedules import (
+    BetaSchedule,
+    CubicSchedule,
+    FastPowerSchedule,
     KappaSchedule,
+    LinearSchedule,
     SmoothstepSchedule,
 )
 from morph.model.layers.gmm import sample_from_typed_gmm
@@ -66,6 +71,16 @@ class IntegrationPredictions:
     num_ins_pred: torch.Tensor
     insertion_preds: dict[str, torch.Tensor]
     h_latent: torch.Tensor | None = None
+    edge_decoder: (
+        Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor],
+            tuple[torch.Tensor, torch.Tensor | Callable[[torch.Tensor], torch.Tensor]],
+        ]
+        | None
+    ) = None
+    edge_layout: tuple[torch.Tensor, torch.Tensor] | None = None
+    insertion_decoder: Callable[[torch.Tensor], dict[str, torch.Tensor]] | None = None
+    compact_edits: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +131,7 @@ class RateIntegrator:
         ins_noise_scale=0.65,
         renoise_insertions: bool = True,  # match unconditional training-time noising
         exact_schedule_integration: bool = True,
+        insertion_probability_ceiling: float = 1.0,
         del_schedule: KappaSchedule | None = None,
         ins_schedule: KappaSchedule | None = None,
         sub_schedule: KappaSchedule | None = None,
@@ -143,6 +159,12 @@ class RateIntegrator:
         self.ins_noise_scale = float(ins_noise_scale) / cstd
         self.renoise_insertions = renoise_insertions
         self.exact_schedule_integration = bool(exact_schedule_integration)
+        if not 0.0 < insertion_probability_ceiling <= 1.0:
+            raise ValueError("insertion_probability_ceiling must be in (0, 1]")
+        # 1.0 leaves sampling unchanged. RL lowers it because the matching policy
+        # density's derivative, d/dp log(1 - p) = -1/(1 - p), diverges at p = 1,
+        # and the float32 log floor bounds that term's value but not its gradient.
+        self.insertion_probability_ceiling = float(insertion_probability_ceiling)
         self.time_strategy = time_strategy
         self.time_beta_alpha = time_beta_alpha
         self.time_beta_beta = time_beta_beta
@@ -199,6 +221,62 @@ class RateIntegrator:
             insertion=step(self.ins_schedule),
             deletion=step(self.del_schedule),
         )
+
+    def prepare_step_masses(
+        self, t0: float, step_sizes: list[float], template: torch.Tensor
+    ) -> list[ScheduleStepMasses] | None:
+        """Evaluate the fixed grid in one pass and share its masses across graphs."""
+        # CPU vector and tail implementations of pow can round differently
+        # within one graph batch, especially towards the end of a log grid.
+        if (
+            template.device.type != "cuda"
+            or type(self).schedule_step_masses
+            is not RateIntegrator.schedule_step_masses
+            or type(self).integrate_step_gnn is not RateIntegrator.integrate_step_gnn
+        ):
+            return None
+        schedules = (
+            self.sub_schedule,
+            self.sub_e_schedule,
+            self.ins_schedule,
+            self.del_schedule,
+        )
+        pointwise_types = (
+            LinearSchedule,
+            CubicSchedule,
+            FastPowerSchedule,
+            SmoothstepSchedule,
+            BetaSchedule,
+        )
+        # A custom schedule can use the graph dimension or maintain per-step state.
+        if any(type(schedule) not in pointwise_types for schedule in schedules):
+            return None
+        if not step_sizes:
+            return []
+        final = self.schedule_step_masses(template, step_sizes[-1], is_final=True)
+        if len(step_sizes) == 1:
+            return [final]
+
+        # Round after every addition, exactly as in the sampling loop. A parallel
+        # prefix sum can change late log-grid masses near the singular endpoint.
+        times = [torch.tensor(t0, dtype=template.dtype, device="cpu")]
+        for dt in step_sizes[:-2]:
+            times.append(times[-1] + dt)
+        t = torch.stack(times).to(template.device)
+        dt = template.new_tensor(step_sizes[:-1])
+        grid = self.schedule_step_masses(t, dt)
+
+        def per_graph(values):
+            return values[:, None].expand(-1, template.numel()).unbind()
+
+        rows = zip(
+            per_graph(grid.substitution),
+            per_graph(grid.edge_substitution),
+            per_graph(grid.insertion),
+            per_graph(grid.deletion),
+            strict=True,
+        )
+        return [ScheduleStepMasses(*row) for row in rows] + [final]
 
     def _distr_to_device(self, device: torch.device):
         device = (
@@ -341,16 +419,21 @@ class RateIntegrator:
         kappa = self.sub_e_schedule.kappa_t(t_per_edge).unsqueeze(1)
         return self._kappa_mix_sample(clean_idx, self._cat_edge, kappa)
 
-    def _select_spawning_nodes(self, mol_t, num_ins_pred, ins_step_node):
-        """Sample insertion events and enforce the per-graph atom limit."""
+    def _select_spawning_nodes(
+        self, mol_t, num_ins_pred, ins_step_node, *, record_sampled: bool = False
+    ):
+        """Return applied insertions, spawn indices and an optional sampled mask."""
         batch_id = mol_t.batch
         # ``num_ins_pred`` is the expected number of pending endpoint
         # insertions. The schedule mass is the per-endpoint transition
         # probability for this interval, not a hazard to exponentiate jointly
         # with the model prediction. At most one insertion per spawning node is
         # supported in a numerical step, matching the historical sampler.
-        p_ins = (num_ins_pred * ins_step_node).clamp(0.0, 1.0)
+        p_ins = (num_ins_pred * ins_step_node).clamp(
+            0.0, self.insertion_probability_ceiling
+        )
         do_ins = torch.rand_like(p_ins) < p_ins
+        sampled_insertions = do_ins.clone() if record_sampled else None
 
         spawn_orig_indices = torch.where(do_ins)[0]
         has_insertions = spawn_orig_indices.numel() > 0
@@ -373,7 +456,7 @@ class RateIntegrator:
             if overflow_graphs:
                 spawn_orig_indices = torch.where(do_ins)[0]
 
-        return do_ins, spawn_orig_indices
+        return do_ins, spawn_orig_indices, sampled_insertions
 
     @staticmethod
     def _sample_node_edits(predictions, sub_step_node, del_step_node):
@@ -400,19 +483,48 @@ class RateIntegrator:
         e_t, e_1 = mol_t.e, predictions.mol_1_pred.e
         # ``mol_1_pred`` is built on ``mol_t.edge_index`` by the sampling loop,
         # so all edge tensors already share an order. Avoid sorting them twice.
-        triu_positions, full_to_triu = batched_triu_edge_layout(
-            edge_index, batch_id, mol_t.num_nodes_per_graph
+        triu_positions, full_to_triu = (
+            predictions.edge_layout
+            or batched_triu_edge_layout(edge_index, batch_id, mol_t.num_nodes_per_graph)
         )
         edge_index_triu = edge_index[:, triu_positions]
         e_triu = e_t[triu_positions]
-        do_sub_e_probs_triu = predictions.do_sub_e_probs[triu_positions]
-        e_1_triu = e_1[triu_positions]
-
-        q_sub_e = do_sub_e_probs_triu.view(-1)
         batch_id_edge = batch_id[edge_index_triu[0]]
         sub_e_step_triu = step_masses.edge_substitution[batch_id_edge]
-        p_mod_e = (q_sub_e * sub_e_step_triu).view(-1)
-        do_sub_e = torch.rand_like(p_mod_e) < p_mod_e
+        if predictions.edge_decoder is None:
+            q_sub_e = predictions.do_sub_e_probs[triu_positions].view(-1)
+            e_1_triu = e_1[triu_positions]
+            p_mod_e = (q_sub_e * sub_e_step_triu).view(-1)
+            do_sub_e = torch.rand_like(p_mod_e) < p_mod_e
+        else:
+            # sigmoid(logit) <= 1. Only u < mass can pass the original
+            # u < sigmoid(logit) * mass test. Reuse exactly that same draw.
+            u = torch.rand_like(sub_e_step_triu)
+            subset = (u < sub_e_step_triu).nonzero(as_tuple=True)[0]
+            do_sub_e = torch.zeros_like(u, dtype=torch.bool)
+            e_1_triu = e_triu.clone()
+            # The final step admits every pair. Limit the lifetime and width
+            # of the temporary 704-channel decoder input for large batches.
+            chunks = (
+                subset.split(1 << 20)
+                if getattr(predictions, "compact_edits", False)
+                else (subset,)
+            )
+            for chunk in chunks:
+                if not chunk.numel():
+                    continue
+                q, targets = predictions.edge_decoder(
+                    edge_index_triu[:, chunk], chunk, triu_positions[chunk]
+                )
+                accepted = u[chunk] < q * sub_e_step_triu[chunk]
+                do_sub_e[chunk] = accepted
+                if callable(targets):
+                    selected = accepted.nonzero(as_tuple=True)[0]
+                    if selected.numel():
+                        e_1_triu[chunk[selected]] = targets(selected)
+                else:
+                    e_1_triu[chunk] = targets
+                del q, targets
         e_triu = torch.where(do_sub_e, e_1_triu, e_triu)
 
         # Mirror the changed per-pair values into the existing directed order.
@@ -463,16 +575,26 @@ class RateIntegrator:
             torch.Tensor,
         ]
         | None = None,
+        insertion_position_update: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
         is_final: bool = False,
+        step_masses: ScheduleStepMasses | None = None,
     ) -> ChemBatch | tuple[ChemBatch, IntegrationStepTrace]:
         """Integrate one step, optionally returning its realized edit trace.
 
         By default positions use the standard Euler update. ``position_update``
         optionally supplies an alternative coordinate kernel while retaining the
-        same topology transition. The sampling loop supplies ``is_final`` to
-        complete discrete transitions on its final iteration.
+        same topology transition. ``insertion_position_update`` optionally
+        transforms sampled clean insertion positions before renoising and bond
+        prediction. It receives positions in normalized model coordinates and
+        one next-step time per inserted atom. Both callbacks must return the
+        same shape without modifying their inputs in place. The sampling loop
+        supplies ``is_final`` to complete discrete transitions on its final
+        iteration.
         """
         active_device = mol_t["positions"].device
+        if return_step_trace and predictions.edge_decoder is not None:
+            raise ValueError("A complete integration trace requires dense edge targets")
         self._distr_to_device(active_device)
 
         x_t, a_t, _, _, edge_index, batch_id = batch_unpack(mol_t)
@@ -497,10 +619,8 @@ class RateIntegrator:
         conditioning_keep_mask = (
             mol_t["keep_mask"] if "keep_mask" in mol_t else None  # noqa: SIM401
         )
-        move_rate = 1 / (1 - t).clamp(min=eps, max=1.0 - eps)
-        move_rate_node = move_rate[batch_id]
-
-        step_masses = self.schedule_step_masses(t, dt_graph, is_final=is_final)
+        if step_masses is None:
+            step_masses = self.schedule_step_masses(t, dt_graph, is_final=is_final)
         sub_step_node = step_masses.substitution[batch_id]
         ins_step_node = step_masses.insertion[batch_id]
         del_step_node = step_masses.deletion[batch_id]
@@ -510,8 +630,7 @@ class RateIntegrator:
         # coefficient, so no new Gaussian movement noise is injected here.
         x_t_original = x_t
         if position_update is None:
-            velocity = (x_1 - x_t) * move_rate_node.view(-1, 1)
-            x_t = x_t + velocity * dt_position
+            x_t = euler_position_mean(x_t, x_1, t[batch_id], dt_position, eps=eps)
         else:
             x_t = position_update(x_t, x_1, t[batch_id], dt_position)
             if x_t.shape != x_t_original.shape:
@@ -520,8 +639,11 @@ class RateIntegrator:
                     f"expected {tuple(x_t_original.shape)}, got {tuple(x_t.shape)}"
                 )
 
-        do_ins, spawn_orig_indices = self._select_spawning_nodes(
-            mol_t, predictions.num_ins_pred, ins_step_node
+        do_ins, spawn_orig_indices, sampled_insertions = self._select_spawning_nodes(
+            mol_t,
+            predictions.num_ins_pred,
+            ins_step_node,
+            record_sampled=return_step_trace,
         )
         has_insertions = spawn_orig_indices.numel() > 0
 
@@ -551,6 +673,7 @@ class RateIntegrator:
             _edge_counts=mol_t.num_edges_per_graph,
         )
 
+        sampled_node_deletions = do_del.clone() if return_step_trace else None
         node_keep = self._constrain_deletions(mol_t, do_del)
 
         num_original = mol.num_nodes
@@ -590,6 +713,7 @@ class RateIntegrator:
                 ),
                 force_charge_idx=force_charge_idx,
                 return_step_trace=return_step_trace,
+                insertion_position_update=insertion_position_update,
             )
 
         mol.contexts.update(mol_t.contexts)
@@ -601,10 +725,12 @@ class RateIntegrator:
             charge_targets=c_1,
             node_substitutions=do_sub_a,
             node_deletions=do_del,
+            sampled_node_deletions=sampled_node_deletions,
             edge_index=edge_edit.edge_index,
             edge_type_targets=edge_edit.targets,
             edge_substitutions=edge_edit.selected,
             insertions=do_ins,
+            sampled_insertions=sampled_insertions,
             insertion=insertion_trace,
         )
 
@@ -615,19 +741,34 @@ class RateIntegrator:
         *,
         force_charge_idx: int | None = None,
         return_step_trace: bool = False,
+        insertion_position_update: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
     ) -> tuple[ChemBatch, InsertionStepTrace | None]:
         """Sample inserted atoms and join them (predicted edges if a head is given)."""
         if self.insertion_head_mode == "unimodal":
             ins_head_keys = ("mu", "a_logits", "c_logits")
         else:
             ins_head_keys = ("mu", "sigma", "pi", "a_probs", "c_probs")
-        active_insertion_pred = {
-            key: context.predictions.insertion_preds[key][context.spawn_indices]
-            for key in ins_head_keys
-        }
+        decoder = context.predictions.insertion_decoder
+        if decoder is not None:
+            active_insertion_pred = decoder(context.spawn_indices)
+        else:
+            active_insertion_pred = {
+                key: context.predictions.insertion_preds[key][context.spawn_indices]
+                for key in ins_head_keys
+            }
         ins_batch_id = context.mol_t.batch[context.spawn_indices]
         t_ins = context.time_next[ins_batch_id]
         clean_atoms = self.sample_insertions(active_insertion_pred, t_ins)
+        if insertion_position_update is not None:
+            positions = insertion_position_update(clean_atoms.x, t_ins)
+            if positions.shape != clean_atoms.x.shape:
+                raise ValueError(
+                    "insertion_position_update must preserve the position tensor "
+                    f"shape; expected {tuple(clean_atoms.x.shape)}, "
+                    f"got {tuple(positions.shape)}"
+                )
+            clean_atoms.x = positions
         if force_charge_idx is not None:
             clean_atoms.c = torch.full_like(clean_atoms.c, force_charge_idx)
         clean_atoms.batch = ins_batch_id
@@ -691,6 +832,7 @@ class RateIntegrator:
                     else None
                 ),
                 sample_fallback_edge_types=lambda n: sample_edge_types(edge_dist, n),
+                merge_sorted=context.predictions.compact_edits,
             )
         else:
             # Fall back to random edge sampling (outsourced).

@@ -11,11 +11,13 @@ with either sampled (:func:`join_with_atoms`) or model-predicted
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
 
 from morph.dataset.core.atomic_data import ChemBatch, batch_from_flat
+from morph.performance import active_preset
 from morph.utils.edge_alignment import EDGE_ALIGNER
 
 if TYPE_CHECKING:
@@ -223,6 +225,128 @@ def join_with_atoms(
     )
 
 
+def _merge_order(old_counts, old_ids, new_ids, *, sorted_new):
+    """Stable merge of graph-contiguous rows and a small insertion suffix.
+
+    Each old row moves by the number of new rows in earlier graphs. Each
+    inserted row follows the original rows of its own graph. Only the new
+    edge suffix can be out of order after mirroring.
+    """
+    added = torch.zeros_like(old_counts).scatter_add_(
+        0, new_ids, torch.ones_like(new_ids)
+    )
+    before = added.cumsum(0) - added
+    old = torch.arange(old_ids.numel(), device=old_ids.device)
+    new = torch.arange(new_ids.numel(), device=new_ids.device)
+    order = new if sorted_new else new_ids.argsort(stable=True)
+    merged = old_ids.new_empty(old.numel() + new.numel())
+    merged[old + before[old_ids]] = old
+    merged[new + old_counts.cumsum(0)[new_ids[order]]] = old.numel() + order
+    return merged, old_counts + added
+
+
+@cache
+def _edge_merge_kernel():
+    """Only GPU generation needs the Triton dependency."""
+    import triton  # noqa: PLC0415
+    import triton.language as tl  # noqa: PLC0415
+
+    @triton.jit
+    def merge(
+        Index,
+        Labels,
+        Batch,
+        Inverse,
+        Shift,
+        Order,
+        Result,
+        Out,
+        count,
+        total,
+        nodes,
+        graphs,
+        TILE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
+        valid = row < count
+        pos = row if Order is None else tl.load(Order + row, valid, 0)
+        src = tl.load(Index + pos, valid, 0)
+        dst = tl.load(Index + count + pos, valid, 0)
+        valid = valid & (src >= 0) & (src < nodes) & (dst >= 0) & (dst < nodes)
+        graph = tl.load(Batch + src, valid, 0)
+        valid = valid & (graph >= 0) & (graph < graphs)
+        target = row + tl.load(Shift + graph, valid, 0)
+        valid = valid & (target >= 0) & (target < total)
+        tl.store(Result + target, tl.load(Inverse + src, valid, 0), valid)
+        tl.store(Result + total + target, tl.load(Inverse + dst, valid, 0), valid)
+        tl.store(Out + target, tl.load(Labels + pos, valid, 0), valid)
+
+    return merge
+
+
+def _merge_edges(batch, inverse, counts, old_index, old_types, new_index, new_types):
+    """Remap endpoints while scattering each old and new row exactly once."""
+    ids = batch[new_index[0]]
+    if (
+        active_preset() == "generation"
+        and batch.is_cuda
+        and batch.device.index == torch.cuda.current_device()
+        and not torch.is_grad_enabled()
+        and all(
+            t.dtype == torch.long and t.is_contiguous() and t.device == batch.device
+            for t in (
+                batch,
+                inverse,
+                counts,
+                old_index,
+                old_types,
+                new_index,
+                new_types,
+            )
+        )
+        and old_index.shape == (2, old_types.numel())
+        and new_index.shape == (2, new_types.numel())
+        and old_types.ndim == new_types.ndim == 1
+    ):
+        # Old edges are graph-contiguous. The only sort required is for the
+        # small mirrored insertion suffix. No two rows have the same target.
+        added = torch.zeros_like(counts).scatter_add_(0, ids, torch.ones_like(ids))
+        total = old_types.numel() + new_types.numel()
+        result = old_index.new_empty((2, total))
+        out = old_types.new_empty(total)
+        merge = _edge_merge_kernel()
+        for index, labels, shift, order in (
+            (old_index, old_types, added.cumsum(0) - added, None),
+            (new_index, new_types, counts.cumsum(0), ids.argsort(stable=True)),
+        ):
+            count = labels.numel()
+            if count:
+                merge[((count + 511) // 512,)](
+                    index,
+                    labels,
+                    batch,
+                    inverse,
+                    shift,
+                    order,
+                    result,
+                    out,
+                    count,
+                    total,
+                    batch.numel(),
+                    counts.numel(),
+                    512,
+                    num_warps=4,
+                )
+        return result, out, counts + added
+
+    order, merged_counts = _merge_order(
+        counts, batch[old_index[0]], ids, sorted_new=False
+    )
+    index = torch.cat([old_index, new_index], dim=1)
+    labels = torch.cat([old_types, new_types])
+    return inverse[index[:, order]], labels[order], merged_counts
+
+
 def join_with_predicted_edges(
     mol_batch: ChemBatch,
     new_atoms_batch: ChemBatch,
@@ -234,6 +358,7 @@ def join_with_predicted_edges(
     ins_to_ins_src_idx: torch.Tensor | None = None,
     ins_to_ins_dst_idx: torch.Tensor | None = None,
     sample_fallback_edge_types: Callable[[int], torch.Tensor] | None = None,
+    merge_sorted: bool = False,
 ) -> ChemBatch:
     """Join molecules with newly inserted atoms using model-predicted edges.
 
@@ -315,8 +440,11 @@ def join_with_predicted_edges(
         new_edge_index, (new_e,) = EDGE_ALIGNER.symmetrize_edges(
             new_triu, [new_e_triu], num_nodes=positions.shape[0]
         )
-        combined_edge_index = torch.cat([existing_edge_index, new_edge_index], dim=1)
-        combined_e = torch.cat([existing_e, new_e], dim=0)
+        if not merge_sorted:
+            combined_edge_index = torch.cat(
+                [existing_edge_index, new_edge_index], dim=1
+            )
+            combined_e = torch.cat([existing_e, new_e], dim=0)
     else:
         combined_edge_index, combined_e = existing_edge_index, existing_e
 
@@ -335,6 +463,40 @@ def join_with_predicted_edges(
             ]
         )
     system_extras = {key: mol_batch[key] for key in mol_batch.keys["system"]}
+    if merge_sorted and triu_list:
+        # Both ChemBatch inputs are grouped. Reproduce batch_from_flat's
+        # stable order without sorting the whole directed graph each step.
+        nodes, node_counts = _merge_order(
+            mol_batch.num_nodes_per_graph,
+            mol_batch.batch,
+            new_atoms_batch_idx,
+            sorted_new=True,
+        )
+        inverse = torch.empty_like(nodes)
+        inverse[nodes] = torch.arange(nodes.numel(), device=device)
+        combined_edge_index, combined_e, edge_counts = _merge_edges(
+            new_batch,
+            inverse,
+            mol_batch.num_edges_per_graph,
+            existing_edge_index,
+            existing_e,
+            new_edge_index,
+            new_e,
+        )
+        return batch_from_flat(
+            positions[nodes],
+            atom_types[nodes],
+            None if charge_types is None else charge_types[nodes],
+            combined_e,
+            combined_edge_index,
+            new_batch[nodes],
+            num_graphs=mol_batch.num_graphs,
+            _already_sorted=True,
+            _node_counts=node_counts,
+            _edge_counts=edge_counts,
+            node_extras={k: v[nodes] for k, v in node_extras.items()},
+            system_extras=system_extras,
+        )
     return batch_from_flat(
         positions,
         atom_types,

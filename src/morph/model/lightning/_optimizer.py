@@ -12,6 +12,131 @@ from omegaconf import OmegaConf
 from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 from morph._vendor.muon import MuonWithAuxAdam, SingleDeviceMuonWithAuxAdam
+from morph.native import cpu_enabled
+from morph.performance import active_preset, with_performance
+
+
+class CpuBlasMuon(torch.optim.Muon):
+    """Use FP32 BLAS with BF16 intermediate rounding for CPU orthogonalization."""
+
+    def __init__(self, *args, **kwargs):
+        if not cpu_enabled():
+            raise RuntimeError("Enable the native CPU operators with MORPH_NATIVE=cpu")
+        super().__init__(*args, **kwargs)
+
+    @staticmethod
+    def _orthogonalize(update, group):
+        # Tiny matrices have little BLAS work to amortize conversions. Native
+        # BF16 addmm can round differently from FP32 BLAS on x86.
+        if update.numel() < 256:
+            return _zeropower_via_newtonschulz(
+                update, group["ns_coefficients"], group["ns_steps"], group["eps"]
+            )
+        tall = update.size(0) > update.size(1)
+        normalized = update.bfloat16()
+        if tall:
+            normalized = normalized.T
+        # Match Torch's in-place division when BF16 input aliases the
+        # momentum buffer in the non-Nesterov recurrence.
+        normalized.div_(normalized.norm().clamp(min=group["eps"]))
+        output = torch.ops.morph_native.muon_iterations(
+            normalized, group["ns_coefficients"], group["ns_steps"]
+        )
+        return output.T if tall else output
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """Apply the Torch Muon recurrence and preserve its momentum state."""
+        if any(p.device.type != "cpu" for g in self.param_groups for p in g["params"]):
+            return super().step(closure)
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            params, grads, buffers = [], [], []
+            self._init_group(group, params, grads, buffers)
+            lr = float(group["lr"])
+            momentum = group["momentum"]
+            weight_decay = group["weight_decay"]
+            apply_decay = isinstance(weight_decay, torch.Tensor) or weight_decay != 0
+            for p, grad, buf in zip(params, grads, buffers, strict=True):
+                buf.lerp_(grad, 1 - momentum)
+                update = grad.lerp(buf, momentum) if group["nesterov"] else buf
+                update = self._orthogonalize(update, group)
+                if apply_decay:
+                    p.mul_(1 - lr * weight_decay)
+                p.add_(update, alpha=-_adjust_lr(lr, group["adjust_lr_fn"], p.shape))
+        return loss
+
+
+class BatchedMuon(torch.optim.Muon):
+    """Group same-shaped CUDA matrices for independent Newton-Schulz iterations."""
+
+    @staticmethod
+    def _orthogonalize(updates, group):
+        coeff = group["ns_coefficients"]
+        steps, eps = group["ns_steps"], group["eps"]
+        if len(updates) == 1:
+            return (_zeropower_via_newtonschulz(updates[0], coeff, steps, eps),)
+        a, b, c = coeff
+        x = torch.stack(updates).bfloat16()
+        tall = x.size(1) > x.size(2)
+        if tall:
+            x = x.mT
+        x.div_(torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True).clamp_min_(eps))
+        for _ in range(steps):
+            gram = torch.bmm(x, x.mT)
+            correction = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.baddbmm(x, correction, x, beta=a)
+        return (x.mT if tall else x).unbind()
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """Retain the native parameter order and per-parameter momentum state."""
+        # A BF16 momentum buffer can alias the in-place normalization in Torch.
+        # Use the original optimizer whenever its aliasing would be observable.
+        if (
+            torch.are_deterministic_algorithms_enabled()
+            or any(
+                not p.is_cuda or p.dtype != torch.float32 or p.ndim != 2
+                for group in self.param_groups
+                for p in group["params"]
+            )
+            or any(
+                torch.is_tensor(g["lr"]) or g["ns_steps"] >= 100
+                for g in self.param_groups
+            )
+        ):
+            return super().step(closure)
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            params, grads, buffers = [], [], []
+            self._init_group(group, params, grads, buffers)
+            if not params:
+                continue
+            momentum, lr = group["momentum"], group["lr"]
+            torch._foreach_lerp_(buffers, grads, 1 - momentum)
+            values = (
+                torch._foreach_lerp(grads, buffers, momentum)
+                if group["nesterov"]
+                else buffers
+            )
+            buckets = {}
+            for p, u in zip(params, values, strict=True):
+                buckets.setdefault((p.device, p.shape), []).append((p, u))
+            for (_, shape), bucket in buckets.items():
+                adjusted = _adjust_lr(lr, group["adjust_lr_fn"], shape)
+                # Limit the temporary Gram matrices for models with many layers.
+                for start in range(0, len(bucket), 16):
+                    weights, updates = zip(*bucket[start : start + 16], strict=True)
+                    result = self._orthogonalize(updates, group)
+                    torch._foreach_mul_(weights, 1 - lr * group["weight_decay"])
+                    torch._foreach_add_(weights, result, alpha=-adjusted)
+        return loss
 
 
 class CudaGraphMuon(torch.optim.Muon):
@@ -89,6 +214,10 @@ class CudaGraphMuon(torch.optim.Muon):
                 self._init_group(group, params, grads, buffers)
                 if not params:
                     continue
+                weight_decay = group["weight_decay"]
+                apply_decay = (
+                    isinstance(weight_decay, torch.Tensor) or weight_decay != 0
+                )
                 # Gradient participation, layout and recurrence settings may
                 # change, while LR and weight decay can change without capture.
                 key = (
@@ -110,7 +239,8 @@ class CudaGraphMuon(torch.optim.Muon):
                 torch._foreach_copy_(static_grads, grads)
                 graph.replay()
                 for param, update in zip(params, updates, strict=True):
-                    param.mul_(1 - group["lr"] * group["weight_decay"])
+                    if apply_decay:
+                        param.mul_(1 - group["lr"] * weight_decay)
                     param.add_(
                         update,
                         alpha=-_adjust_lr(
@@ -218,6 +348,7 @@ class OptimizerMixin:
             gradient_clip_algorithm=algorithm,
         )
 
+    @with_performance
     def configure_optimizers(self):
         """Build one configured optimizer or native Muon plus auxiliary AdamW."""
         opt_cfg = self.optimizer_config.optimizer
@@ -314,9 +445,17 @@ class OptimizerMixin:
         optimizer_names = []
         if muon_params:
             execution = opt_cfg.get("execution", "native")
-            if execution not in {"native", "cuda_graph"}:
-                raise ValueError("Muon execution must be native or cuda_graph")
-            optimizer_cls = torch.optim.Muon if execution == "native" else CudaGraphMuon
+            classes = {
+                "native": torch.optim.Muon,
+                "batched": BatchedMuon,
+                "cuda_graph": CudaGraphMuon,
+                "cpu_blas": CpuBlasMuon,
+            }
+            if execution not in classes:
+                raise ValueError(
+                    "Muon execution must be native, batched, cuda_graph or cpu_blas"
+                )
+            optimizer_cls = classes[execution]
             optimizers.append(
                 optimizer_cls(
                     muon_params,
@@ -358,6 +497,15 @@ class OptimizerMixin:
         scheduler_cfg["optimizer"] = optimizer
         return hydra.utils.instantiate(scheduler_cfg)
 
+    def _log_training_loss(self, loss):
+        # Lightning converts progress-bar metrics to Python numbers on every
+        # batch, even without a progress bar. Keep the logger and callbacks.
+        display = (
+            active_preset() != "training"
+            or getattr(self._trainer, "progress_bar_callback", True) is not None
+        )
+        self.log("loss/train", loss.detach(), prog_bar=display)
+
     def _manual_training_step(self, batch, batch_idx):
         """Accumulate gradients and step all native optimizers together."""
         optimizers = self.optimizers()
@@ -376,7 +524,7 @@ class OptimizerMixin:
         loss = self.shared_step(batch, batch_idx)
         if step_now:
             self._maybe_log_per_loss_grad_norms()
-        self.log("loss/train", loss.detach(), prog_bar=True)
+        self._log_training_loss(loss)
 
         block_sync = getattr(self.trainer.strategy, "block_backward_sync", nullcontext)
         sync_context = nullcontext() if step_now else block_sync()

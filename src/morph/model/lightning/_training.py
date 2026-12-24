@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from morph.model.backbones.dit import DiTBackboneWithHeads
+from morph.model.layers.heads import GMMInsertionHead, UnimodalInsertionHead
 from morph.model.losses import FlowLossMixin
+from morph.performance import active_preset
+from morph.utils.graph_math import substitution_rows
 
 if TYPE_CHECKING:
     import torch
@@ -21,9 +25,47 @@ class TrainingMixin(FlowLossMixin):
                 "the training module."
             )
 
-        mols_t, _, _, t = batch
+        mols_t, _, targets, t = batch
         # Resolve the Python graph-size bound outside a compiled forward.
-        preds = self.model(mols_t, t.view(-1, 1), max_seqlen=mols_t.max_seqlen)
+        kwargs = {}
+        compact = (
+            self.training
+            and active_preset() == "training"
+            and isinstance(self.model, DiTBackboneWithHeads)
+            and getattr(self.model.forward, "accepts_training_rows", False)
+        )
+        if (
+            compact
+            and type(self.model.insertion_head)
+            in (UnimodalInsertionHead, GMMInsertionHead)
+            and type(self)._insertion_content_loss
+            is FlowLossMixin._insertion_content_loss
+            and type(self).loss_from_predictions is FlowLossMixin.loss_from_predictions
+        ):
+            kwargs["insertion_rows"] = (
+                targets.nearest_node_idx
+                if self.insertion_head_mode == "unimodal"
+                else targets.spawn_node_idx
+            )
+        if (
+            compact
+            and self.representation.requires_topology
+            and self.model.heads.independent_adapters
+            and type(self)._substitution_losses is FlowLossMixin._substitution_losses
+            and type(self).loss_from_predictions is FlowLossMixin.loss_from_predictions
+        ):
+            # Only positive substitution labels enter class_loss. The binary
+            # decision still supervises every pair. Worker-built indices avoid
+            # a synchronizing CUDA nonzero before the compiled model.
+            rows = getattr(mols_t, "_substitution_rows", None)
+            if rows is None:
+                rows = substitution_rows(mols_t.edge_index, mols_t.lambda_e_sub)
+            kwargs["class_edges"] = rows
+            if type(self.model) is DiTBackboneWithHeads:
+                kwargs["unique_class_edges"] = True
+        preds = self.model(
+            mols_t, t.view(-1, 1), max_seqlen=mols_t.max_seqlen, **kwargs
+        )
         loss = self.loss_from_predictions(preds, batch)
         self.log_dict(self.loss_accumulator.log_dict(), prog_bar=False)
         return loss
@@ -32,7 +74,7 @@ class TrainingMixin(FlowLossMixin):
         """Compute and log a loss for Lightning's automatic optimization."""
         loss = self.shared_step(batch, batch_idx)
         self._maybe_log_per_loss_grad_norms()
-        self.log("loss/train", loss.detach(), prog_bar=True)
+        self._log_training_loss(loss)
         return loss
 
     def _maybe_log_per_loss_grad_norms(self) -> None:

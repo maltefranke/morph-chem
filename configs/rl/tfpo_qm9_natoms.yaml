@@ -1,0 +1,24 @@
+# @package _global_
+defaults:
+  - tfpo
+  - override /defaults: qm9/qm9
+  - _self_
+
+# The checkpoint determines the insertion head. The default is
+# unimodal; use insertion_head=gmm only for a matching GMM checkpoint.
+rl:
+  n_updates: 3000
+  lr: 1e-4
+  max_atoms: 100
+  tfpo:
+    # Match the GMM head's initial standard deviation.
+    sigma_ins: 0.5
+  reward:
+    name: n_atoms
+    wrappers:
+      validity_gate:
+        enabled: true
+      scaffold_diversity:
+        enabled: true
+  wandb:
+    project: morph-tfpo-qm9-natoms

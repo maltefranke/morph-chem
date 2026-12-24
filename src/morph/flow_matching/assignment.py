@@ -1,8 +1,8 @@
 """Partial-optimal-transport alignment for flow matching.
 
 Two layers in one module:
-  * the data-structure-agnostic assignment maths (cost matrices, Hungarian
-    solving and MCS constraints) in pure ``numpy`` / ``scipy``;
+  * coordinate costs, Hungarian assignment and MCS constraints using NumPy,
+    SciPy and optional native XYZ differences;
   * thin wrappers operating on
     :class:`~morph.dataset.core.atomic_data.ChemAtomicData`.
 """
@@ -14,6 +14,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from morph.dataset.core.atomic_data import ChemAtomicData
+from morph.native import cpu_enabled
 from morph.utils.graph_math import rigid_alignment
 
 
@@ -25,7 +26,24 @@ def _pairwise_cost(x0, x1, squared=True):
     flow-matching straight-line interpolant and the Kabsch (RMSD) alignment, so
     the permutation and the rotation then descend the same energy.
     """
-    diff = x0[:, np.newaxis] - x1[np.newaxis, :]
+    # Direct XYZ subtraction pays off once the matrix has several hundred
+    # entries. Keep NumPy's own reduction and its floating-point order.
+    if (
+        cpu_enabled()
+        and x0.shape[0] * x1.shape[0] >= 512
+        and x0.ndim == x1.ndim == 2
+        and x0.shape[1] == x1.shape[1] == 3
+        and x0.dtype == x1.dtype
+        and x0.dtype in (np.float32, np.float64)
+        and x0.flags.carray
+        and x1.flags.carray
+        and min(x0.shape[0], x1.shape[0]) > 1
+    ):
+        diff = torch.ops.morph_native.coordinate_differences(
+            torch.from_numpy(x0), torch.from_numpy(x1)
+        ).numpy()
+    else:
+        diff = x0[:, np.newaxis] - x1[np.newaxis, :]
     if squared:
         return np.einsum("ijd,ijd->ij", diff, diff)
     return np.linalg.norm(diff, axis=2)
@@ -67,12 +85,21 @@ def pre_align_positions(x0, x1, num_iterations=2, squared=True):
     *and* rotation. With ``squared=True`` both steps minimize the same energy
     (sum of matched squared distances), so the alternation is well-posed.
     """
+    x1_tensor = torch.from_numpy(x1)
     for _ in range(num_iterations):
         row_ind, col_ind = distance_based_assignment(x0, x1, squared=squared)
         x0_tensor = torch.from_numpy(x0)
-        x1_tensor = torch.from_numpy(x1)
-        R, t = rigid_alignment(x0_tensor[row_ind], x1_tensor[col_ind])
-        x0 = (x0_tensor @ R.T + t).numpy()
+        rows, cols = torch.from_numpy(row_ind), torch.from_numpy(col_ind)
+        if cpu_enabled():
+            x0 = torch.ops.morph_native.fit_points(
+                x0_tensor, x1_tensor, rows, cols
+            ).numpy()
+        else:
+            R, t = rigid_alignment(
+                x0_tensor.index_select(0, rows),
+                x1_tensor.index_select(0, cols),
+            )
+            x0 = (x0_tensor @ R.T + t).numpy()
 
     return x0, x1
 
@@ -259,49 +286,65 @@ def mcs_constrained_assignment(
 # ----------------------------------------------------------------------
 # ChemAtomicData-coupled wrappers
 # ----------------------------------------------------------------------
+def _gather_with_padding(value, index, fill=0):
+    """Gather real rows or the shared padding row at index ``len(value)``."""
+    if value is None:
+        return None
+    padding = value.new_full((1, *value.shape[1:]), fill)
+    return torch.cat((value, padding), dim=0).index_select(0, index)
+
+
 def _align_graph(
     data: ChemAtomicData,
-    permutation: torch.Tensor,
+    order: torch.Tensor,
+    num_slots: int,
+    is_auxiliary: torch.Tensor,
     *,
     positions: torch.Tensor | None = None,
 ) -> ChemAtomicData:
-    """Align real nodes with zero-valued auxiliaries in one allocation."""
-    num_nodes = data.num_nodes
-    is_real = permutation < num_nodes
-    source_idx = permutation[is_real]
-    output_idx = is_real.nonzero(as_tuple=True)[0]
-
-    def _align(value):
-        if value is None:
-            return None
-        aligned = value.new_zeros((permutation.numel(), *value.shape[1:]))
-        aligned[output_idx] = value[source_idx]
-        return aligned
-
-    node_map = torch.full((num_nodes,), -1, dtype=torch.long, device=data.device)
-    node_map[source_idx] = output_idx
-    neighbor_list = None if data.neighbor_list is None else node_map[data.neighbor_list]
+    """Align real nodes and remap edges under a padded gather."""
+    n = data.num_nodes
+    neighbor_list = data.neighbor_list
+    native = (
+        cpu_enabled()
+        and neighbor_list is not None
+        and data.charge_types is not None
+        and data.atom_types.ndim == data.charge_types.ndim == 1
+        and data.atom_types.dtype
+        == data.charge_types.dtype
+        == neighbor_list.dtype
+        == torch.long
+        and data.device.type == "cpu"
+    )
+    if not native or positions is None or data.node_extra_keys:
+        index = order.clamp_max(n)
+    if native:
+        atom_types, charge_types, neighbor_list = torch.ops.morph_native.align_tokens(
+            data.atom_types, data.charge_types, neighbor_list, order, num_slots
+        )
+    else:
+        atom_types = _gather_with_padding(data.atom_types, index)
+        charge_types = _gather_with_padding(data.charge_types, index)
+        if neighbor_list is not None:
+            node_map = order.new_full((num_slots,), -1)
+            node_map[order] = torch.arange(order.numel(), device=data.device)
+            neighbor_list = node_map[:n][neighbor_list]
 
     extra = dict(data.extra)
     for key in data.node_extra_keys:
         if isinstance(extra.get(key), torch.Tensor):
-            extra[key] = _align(extra[key])
+            extra[key] = _gather_with_padding(extra[key], index)
     if neighbor_list is not None and neighbor_list.numel() > 0:
         for key in data.edge_extra_keys:
             if isinstance(extra.get(key), torch.Tensor):
                 extra[key] = extra[key].clone()
 
-    is_auxiliary = _align(data.is_auxiliary)
-    if is_auxiliary is None:
-        is_auxiliary = torch.zeros(
-            (permutation.numel(), 1), dtype=torch.bool, device=data.device
-        )
-    is_auxiliary[~is_real] = True
-
+    if positions is None:
+        positions = _gather_with_padding(data.positions, index)
     return ChemAtomicData(
-        positions=_align(data.positions) if positions is None else positions,
-        atom_types=_align(data.atom_types),
-        charge_types=_align(data.charge_types),
+        positions=positions,
+        atom_types=atom_types,
+        charge_types=charge_types,
         edge_types=(
             data.edge_types.clone()
             if data.edge_types is not None and neighbor_list is not None
@@ -332,41 +375,64 @@ def _align_and_filter(
     row_ind = torch.as_tensor(row_ind, dtype=torch.long, device=sample.device)
     col_ind = torch.as_tensor(col_ind, dtype=torch.long, device=target.device)
 
-    sample_is_real = row_ind < n
-    target_is_real = col_ind < m
-    sample_is_aux = torch.ones(row_ind.numel(), dtype=torch.bool, device=sample.device)
-    target_is_aux = torch.ones(col_ind.numel(), dtype=torch.bool, device=target.device)
-    if sample.is_auxiliary is None:
-        sample_is_aux[sample_is_real] = False
-    else:
-        sample_is_aux[sample_is_real] = sample.is_auxiliary[
-            row_ind[sample_is_real]
-        ].squeeze(-1)
-    if target.is_auxiliary is None:
-        target_is_aux[target_is_real] = False
-    else:
-        target_is_aux[target_is_real] = target.is_auxiliary[
-            col_ind[target_is_real]
-        ].squeeze(-1)
+    if (
+        cpu_enabled()
+        and optimal_transport == "equivariant"
+        and sample.is_auxiliary is None
+        and target.is_auxiliary is None
+        and sample.device.type == target.device.type == "cpu"
+        and not sample.positions.requires_grad
+        and not target.positions.requires_grad
+    ):
+        order0, order1, aux0, aux1, x0, x1 = torch.ops.morph_native.aligned_points(
+            sample.positions, target.positions, row_ind, col_ind
+        )
+        return (
+            _align_graph(sample, order0, n + m, aux0, positions=x0),
+            _align_graph(target, order1, n + m, aux1, positions=x1),
+        )
 
-    valid = ~(sample_is_aux & target_is_aux)
-    sample_positions = sample.positions.new_zeros(
-        (row_ind.numel(), *sample.positions.shape[1:])
-    )
-    sample_positions[sample_is_real] = sample.positions[row_ind[sample_is_real]]
+    sample_index = row_ind.clamp_max(n)
+    target_index = col_ind.clamp_max(m)
+
+    def auxiliary(data, index):
+        if data.is_auxiliary is None:
+            return (index == data.num_nodes).unsqueeze(-1)
+        return _gather_with_padding(data.is_auxiliary, index, fill=True)
+
+    sample_aux = auxiliary(sample, sample_index)
+    target_aux = auxiliary(target, target_index)
+    source_flags, target_flags = sample_aux.flatten(), target_aux.flatten()
+    valid = ~(source_flags & target_flags)
+    valid_rows = valid.nonzero(as_tuple=True)[0]
+    sample_positions = _gather_with_padding(sample.positions, sample_index)
 
     if optimal_transport == "equivariant":
-        match_mask = ~sample_is_aux & ~target_is_aux
-        if match_mask.sum() > 0:
-            target_matches = target.positions[col_ind[match_mask]]
-            rot, trans = rigid_alignment(sample_positions[match_mask], target_matches)
-            # Preserve the established arithmetic order: transform the padded
-            # matrix before dropping dummy-dummy rows. GEMM shape can otherwise
-            # change the final float32 bit at machine precision.
+        matches = (~(source_flags | target_flags)).nonzero(as_tuple=True)[0]
+        if matches.numel():
+            target_matches = target.positions.index_select(
+                0, col_ind.index_select(0, matches)
+            )
+            rot, trans = rigid_alignment(
+                sample_positions.index_select(0, matches), target_matches
+            )
+            # Transform the padded matrix before filtering: GEMM shape may
+            # change the last bit of a float32 result.
             sample_positions = sample_positions @ rot.T + trans
 
-    sample = _align_graph(sample, row_ind[valid], positions=sample_positions[valid])
-    target = _align_graph(target, col_ind[valid])
+    sample = _align_graph(
+        sample,
+        row_ind.index_select(0, valid_rows),
+        n + m,
+        sample_aux.index_select(0, valid_rows),
+        positions=sample_positions.index_select(0, valid_rows),
+    )
+    target = _align_graph(
+        target,
+        col_ind.index_select(0, valid_rows),
+        n + m,
+        target_aux.index_select(0, valid_rows),
+    )
     return sample, target
 
 

@@ -6,11 +6,11 @@ morph/_vendor/licenses/SEMLAFLOW_LICENSE; see morph/_vendor/README.md.
 """
 
 import threading
+from functools import lru_cache
 
 import numpy as np
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem
-from rdkit.Chem.Descriptors import NumRadicalElectrons
+from rdkit.Chem import AllChem, rdqueries
 from scipy.spatial.transform import Rotation
 
 # Silence RDKit's noisy validity/kekulize warnings. These fire once per
@@ -81,6 +81,16 @@ BOND_IDX_MAP = {bond: idx for idx, bond in IDX_BOND_MAP.items()}
 # TODO merge these with check functions in other files
 
 
+@lru_cache(maxsize=512)
+def _atom_template(symbol: str, charge: int, implicit: bool):
+    # RWMol.AddAtom copies its argument. Never expose the template as part of
+    # a returned molecule or update it during sanitization.
+    atom = Chem.Atom(symbol)
+    atom.SetFormalCharge(charge)
+    atom.SetNoImplicit(not implicit)
+    return atom
+
+
 def tensors_to_rdkit_mol(
     atom_types: list[str],
     coords: np.ndarray,
@@ -90,42 +100,72 @@ def tensors_to_rdkit_mol(
     sanitize: bool = True,
     implicit_hydrogens: bool = False,
 ):
-    mol = Chem.EditableMol(Chem.Mol())
+    mol = Chem.RWMol()
 
     # Add atoms with formal charges
     for idx, atomic in enumerate(atom_types):
-        atom = Chem.Atom(atomic)
-        charge = charge_types[idx]
-        atom.SetFormalCharge(charge)
-        atom.SetNoImplicit(not implicit_hydrogens)
-        mol.AddAtom(atom)
+        mol.AddAtom(_atom_template(atomic, charge_types[idx], implicit_hydrogens))
 
-    mol = mol.GetMol()
-
-    # Add 3D coords
-    conf = Chem.Conformer(len(atom_types))
-
-    conf.SetPositions(np.ascontiguousarray(coords, dtype=np.float64))
-
-    mol.AddConformer(conf, assignId=True)
-
-    mol = Chem.EditableMol(mol)
     for edge, edge_type in zip(edge_index, edge_types, strict=True):
         start, end = edge
         mol.AddBond(start, end, edge_type)
 
+    conf = Chem.Conformer(len(atom_types))
+    conf.SetPositions(np.ascontiguousarray(coords, dtype=np.float64))
+    mol.AddConformer(conf, assignId=True)
     try:
         mol = mol.GetMol()
-        # DetermineBonds(mol)
-        for atom in mol.GetAtoms():
-            atom.UpdatePropertyCache(strict=False)
+        mol.UpdatePropertyCache(strict=False)
     except Exception:
         return None
 
     if sanitize:
-        return sanitize_mol_correctly(mol, implicit_hydrogens=implicit_hydrogens)
+        # The fresh atoms already carry the requested hydrogen policy.
+        return _sanitize_mol(mol, no_implicit=not implicit_hydrogens)
 
     return mol
+
+
+@lru_cache(maxsize=64)
+def _triangle(n):
+    return np.triu_indices(n, k=1)
+
+
+def decode_token_graph(
+    positions, atoms, charges, edges, labels, atom_tokens, edge_tokens, charge_tokens
+):
+    """Build RDKit constructor arguments for a CPU graph with no-bond token zero."""
+    n = len(atoms)
+    atom_names = [atom_tokens[int(index)] for index in atoms]
+    formal_charges = [int(charge_tokens[int(index)]) for index in charges]
+    bond_indices, bond_types = [], []
+    if n > 1:
+        rows, cols = _triangle(n)
+        dense = np.zeros((n, n), dtype=np.int64)
+        src, dst = edges
+        if (src < 0).any() or (dst < 0).any():
+            raise IndexError("Negative molecular edge index")
+        if src.size and max(src.max(), dst.max()) >= n:
+            # Match to_dense_adj(max_num_nodes=...) on truncated inputs.
+            keep = (src < n) & (dst < n)
+            src, dst, labels = src[keep], dst[keep], labels[keep]
+        np.add.at(dense, (src, dst), labels)
+        indices = dense[rows, cols]
+        hit = indices != 0
+        bond_indices = np.column_stack((rows[hit], cols[hit])).tolist()
+        bond_types = [IDX_BOND_MAP[int(edge_tokens[i])] for i in indices[hit]]
+    return atom_names, positions, formal_charges, bond_types, bond_indices
+
+
+def prediction_is_valid(mol, allow_charged):
+    """Keep failures in the output even when RDKit cannot check validity."""
+    if mol is None:
+        return False
+    try:
+        return sanitized_mol_is_valid(mol, allow_charged=allow_charged)
+    except Exception as exc:
+        print(f"Error checking validity of molecule: {exc}")
+        return False
 
 
 def sanitize_mol_correctly(mol: Chem.Mol, *, implicit_hydrogens: bool | None = False):
@@ -136,8 +176,14 @@ def sanitize_mol_correctly(mol: Chem.Mol, *, implicit_hydrogens: bool | None = F
         if a.HasProp("_MolFileHCount"):
             a.ClearProp("_MolFileHCount")
 
+    return _sanitize_mol(
+        mol, no_implicit=all(a.GetNoImplicit() for a in mol.GetAtoms())
+    )
+
+
+def _sanitize_mol(mol, *, no_implicit):
     flags = Chem.SanitizeFlags.SANITIZE_ALL
-    if all(a.GetNoImplicit() for a in mol.GetAtoms()):
+    if no_implicit:
         flags &= ~Chem.SanitizeFlags.SANITIZE_ADJUSTHS
 
     # Explicit-H graphs must not acquire extra H; implicit-H graphs need ADJUSTHS.
@@ -159,11 +205,25 @@ def mol_is_valid(
     if mol is None or mol.GetNumAtoms() == 0:
         return False
     sanitized_mol = sanitize_mol_correctly(Chem.Mol(mol), implicit_hydrogens=None)
+    return sanitized_mol_is_valid(sanitized_mol, allow_radical, allow_charged)
+
+
+# The validity predicate only needs to find one radical. RDKit evaluates
+# this single-atom query in C++ and can stop at the first match.
+_RADICAL_QUERY = Chem.RWMol()
+_RADICAL_QUERY.AddAtom(rdqueries.NumRadicalElectronsGreaterQueryAtom(0))
+
+
+def sanitized_mol_is_valid(
+    mol: Chem.Mol, allow_radical: bool = False, allow_charged: bool = True
+) -> bool:
+    """Check connectivity, radicals and charge after successful RDKit sanitization."""
     return not (
-        sanitized_mol is None
-        or len(Chem.GetMolFrags(sanitized_mol)) > 1
-        or (not allow_radical and NumRadicalElectrons(sanitized_mol) != 0)
-        or (not allow_charged and Chem.GetFormalCharge(sanitized_mol) != 0)
+        mol is None
+        or mol.GetNumAtoms() == 0
+        or len(Chem.GetMolFrags(mol)) > 1
+        or (not allow_radical and mol.HasSubstructMatch(_RADICAL_QUERY))
+        or (not allow_charged and Chem.GetFormalCharge(mol) != 0)
     )
 
 

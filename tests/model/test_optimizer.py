@@ -14,7 +14,11 @@ from pytorch_lightning import LightningModule, Trainer
 import morph.model.lightning._optimizer as optimizer_module
 import morph.utils.run_config as run_config
 from morph.model.layers.lora import LoRALinear
-from morph.model.lightning._optimizer import CudaGraphMuon, gradient_accumulation_plan
+from morph.model.lightning._optimizer import (
+    CpuBlasMuon,
+    CudaGraphMuon,
+    gradient_accumulation_plan,
+)
 from morph.model.lightning.base import LightningModuleRates
 from morph.utils.run_config import (
     ManualAccumulationWandbLogger,
@@ -281,6 +285,176 @@ def test_external_muon_uses_one_combined_optimizer():
     assert module._optimizer_group_names == ["adam_aux", "muon"]
 
 
+def test_cpu_blas_muon_requires_native(monkeypatch):
+    monkeypatch.setattr(optimizer_module, "cpu_enabled", lambda: False)
+    with pytest.raises(RuntimeError, match="MORPH_NATIVE=cpu"):
+        CpuBlasMuon([torch.nn.Parameter(torch.zeros(2, 2))])
+
+
+requires_cpu_extension = pytest.mark.skipif(
+    not optimizer_module.cpu_enabled(), reason="requires native CPU operators"
+)
+
+
+@requires_cpu_extension
+def test_configured_cpu_blas_muon():
+    module = LightningModuleRates.__new__(LightningModuleRates)
+    torch.nn.Module.__init__(module)
+    module.model = torch.nn.Linear(4, 4)
+    module.loss_weight_wrapper = SimpleNamespace(use_learnable=False)
+    module.optimizer_config = _native_optimizer_config()
+    module.optimizer_config.optimizer.execution = "cpu_blas"
+    optimizers, _ = module.configure_optimizers()
+    assert type(optimizers[0]) is CpuBlasMuon
+    assert type(optimizers[1]) is torch.optim.AdamW
+
+
+@requires_cpu_extension
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cpu_blas_muon_recurrence_and_checkpoint_round_trip(dtype, nesterov):
+    torch.manual_seed(44)
+    reference = [
+        torch.nn.Parameter(torch.randn(shape, dtype=dtype))
+        for shape in [(8, 16), (16, 8), (4, 4)]
+    ]
+    candidate = [torch.nn.Parameter(p.detach().clone()) for p in reference]
+    kwargs = dict(
+        lr=0.11,
+        momentum=0.8,
+        weight_decay=0.07,
+        nesterov=nesterov,
+        ns_steps=3,
+        ns_coefficients=(2.5, -2.0, 0.8),
+        eps=2.0,
+        adjust_lr_fn="match_rms_adamw",
+    )
+    stock = torch.optim.Muon(reference, **kwargs)
+    fast = CpuBlasMuon(candidate, **kwargs)
+    for step in range(4):
+        for optimizer in (stock, fast):
+            optimizer.param_groups[0]["weight_decay"] = 0.0 if step % 2 else 0.07
+        for i, (p, q) in enumerate(zip(reference, candidate, strict=True)):
+            p.grad = torch.zeros_like(p) if step == 0 else torch.randn_like(p)
+            if step == 2 and i == 1:
+                p.grad = None
+            q.grad = None if p.grad is None else p.grad.clone()
+        stock.step()
+        fast.step()
+        for p, q in zip(reference, candidate, strict=True):
+            torch.testing.assert_close(
+                stock.state[p]["momentum_buffer"],
+                fast.state[q]["momentum_buffer"],
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                p.float(),
+                q.float(),
+                rtol=0,
+                atol=8e-3 if dtype == torch.bfloat16 else 2e-4,
+            )
+        if step == 1:
+            fast.load_state_dict(copy.deepcopy(stock.state_dict()))
+        if step == 2:
+            stock.load_state_dict(copy.deepcopy(fast.state_dict()))
+        stock_state, fast_state = stock.state_dict(), fast.state_dict()
+        assert stock_state.keys() == fast_state.keys()
+        assert stock_state["param_groups"] == fast_state["param_groups"]
+        torch.testing.assert_close(
+            stock_state["state"], fast_state["state"], rtol=0, atol=0
+        )
+
+
+@requires_cpu_extension
+def test_cpu_blas_muon_mixed_sizes_keep_small_updates_exact(monkeypatch):
+    torch.manual_seed(44)
+    small = torch.nn.Parameter(torch.randn(8, 16))
+    ref = torch.nn.Parameter(small.detach().clone())
+    tall = torch.nn.Parameter(torch.randn(32, 16))
+    calls = []
+    kernel = torch.ops.morph_native.muon_iterations
+
+    def record(x, coefficients, steps):
+        calls.append(x.shape)
+        return kernel(x, coefficients, steps)
+
+    monkeypatch.setattr(torch.ops.morph_native, "muon_iterations", record)
+    stock = torch.optim.Muon([ref], nesterov=False)
+    fast = CpuBlasMuon([small, tall], nesterov=False)
+    for _ in range(2):
+        small.grad = torch.randn_like(small)
+        ref.grad = small.grad.clone()
+        tall.grad = torch.randn_like(tall)
+        stock.step()
+        fast.step()
+        torch.testing.assert_close(small, ref, rtol=0, atol=0)
+    assert calls == [(16, 32), (16, 32)]
+
+
+@requires_cpu_extension
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "strided", "empty"])
+def test_muon_iterations_round_each_product_under_autocast(layout):
+    torch.manual_seed(9)
+    x = torch.randn(14, 19).bfloat16()
+    if layout == "transposed":
+        x = x.T
+    elif layout == "strided":
+        x = x[:, ::2]
+    elif layout == "empty":
+        x = x[:0]
+    x.div_(x.norm())
+    original = x.clone()
+    abc = (3.0, -4.2, 2.1)
+    expected = x
+    for steps in range(6):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = torch.ops.morph_native.muon_iterations(x, abc, steps)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(x, original, rtol=0, atol=0)
+        z = expected.float()
+        gram = (z @ z.T).bfloat16().float()
+        update = torch.addmm(gram, gram, gram, beta=abc[1], alpha=abc[2]).bfloat16()
+        expected = torch.addmm(z, update.float(), z, beta=abc[0]).bfloat16()
+
+
+@requires_cpu_extension
+@pytest.mark.parametrize("transposed", [False, True])
+def test_muon_iterations_large_gram_matches_float32_products(transposed):
+    torch.manual_seed(51)
+    shape = (512, 256) if transposed else (256, 512)
+    # Bounded, binary-scaled integers make the Gram sum exact in FP32 for
+    # either BLAS reduction order, including the off-diagonal tiles.
+    x = torch.randint(-8, 9, shape).bfloat16() / 1024
+    if transposed:
+        x = x.T
+    abc = (3.4445, -4.775, 2.0315)
+    actual = torch.ops.morph_native.muon_iterations(x, abc, 1)
+    z = x.float()
+    gram = (z @ z.T).bfloat16().float()
+    update = torch.addmm(gram, gram, gram, beta=abc[1], alpha=abc[2]).bfloat16()
+    expected = torch.addmm(z, update.float(), z, beta=abc[0]).bfloat16()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_cpu_extension
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_cpu_blas_muon_runs_closure_once_and_falls_back_for_other_devices(device):
+    param = torch.nn.Parameter(torch.ones(3, 5, device=device))
+    optimizer = CpuBlasMuon([param], ns_steps=1)
+    calls = []
+
+    def closure():
+        calls.append(torch.is_grad_enabled())
+        loss = param.square().sum()
+        loss.backward()
+        return loss
+
+    assert optimizer.step(closure).device.type == device
+    assert calls == [True]
+    assert optimizer.state[param]["momentum_buffer"].device.type == device
+
+
 def test_lora_only_finetune_uses_one_adamw_optimizer():
     module = LightningModuleRates.__new__(LightningModuleRates)
     torch.nn.Module.__init__(module)
@@ -336,6 +510,35 @@ def test_ema_copies_first_5000_logical_updates_then_decays():
     torch.testing.assert_close(
         module.model_ema.weight, torch.full_like(module.model_ema.weight, 2.2)
     )
+
+
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_batched_muon_resume(nesterov):
+    torch.manual_seed(101)
+    shapes = [(32, 64), (32, 64), (64, 32), (64, 32), (16, 32)]
+    a = [torch.nn.Parameter(torch.randn(*s, device="cuda")) for s in shapes]
+    b = copy.deepcopy(a)
+    native = torch.optim.Muon(a, nesterov=nesterov, lr=0.001)
+    batched = optimizer_module.BatchedMuon(b, nesterov=nesterov, lr=0.001)
+    for step in range(4):
+        for i, (u, v) in enumerate(zip(a, b, strict=True)):
+            u.grad = None if i == 1 and step == 1 else torch.randn_like(u)
+            v.grad = None if u.grad is None else u.grad.clone()
+        native.step()
+        batched.step()
+        for u, v in zip(a, b, strict=True):
+            torch.testing.assert_close(
+                native.state[u]["momentum_buffer"],
+                batched.state[v]["momentum_buffer"],
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(u, v, atol=5e-5, rtol=1e-5)
+        if step == 2:
+            state = copy.deepcopy(native.state_dict())
+            native.load_state_dict(copy.deepcopy(batched.state_dict()))
+            batched.load_state_dict(state)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -453,3 +656,21 @@ def test_muon_capture_allows_concurrent_pinned_allocation(monkeypatch, nesterov)
         start.set()
         worker.join(timeout=30)
     assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("bar", [False, True])
+def test_training_loss_keeps_logging_without_progress_bar(monkeypatch, enabled, bar):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "training" if enabled else "off")
+    events = []
+    module = SimpleNamespace(
+        _trainer=SimpleNamespace(progress_bar_callback=object() if bar else None),
+        log=lambda name, value, **kw: events.append((name, value, kw)),
+    )
+    loss = torch.tensor(1.5, requires_grad=True)
+    LightningModuleRates._log_training_loss(module, loss)
+    [(name, value, options)] = events
+    assert name == "loss/train"
+    assert value.data_ptr() == loss.data_ptr()
+    assert not value.requires_grad
+    assert options == {"prog_bar": bar or not enabled}

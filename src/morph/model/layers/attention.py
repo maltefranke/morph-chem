@@ -23,15 +23,24 @@ The dense context block uses PyTorch SDPA directly.
 
 from __future__ import annotations
 
-import os
 from functools import cache
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.utils import to_dense_batch
 
-from morph.model.layers.kernels import pack_normalized_qkv
+from morph.model.layers import TRITON_AVAILABLE, embedding
+from morph.model.layers.kernels import pack_normalized_qkv, supports_qkv_packing
+from morph.model.layers.symmetric_edges import can_reuse_rows
+from morph.native import cpu_enabled, cuda_enabled
+from morph.performance import (
+    active_preset,
+    fast_generation,
+    fast_training,
+    option,
+)
 
 try:
     from flash_attn import flash_attn_varlen_qkvpacked_func  # type: ignore
@@ -41,15 +50,33 @@ except ImportError:  # pragma: no cover
     flash_attn_varlen_qkvpacked_func = None
     _HAS_FLASH_ATTN = False
 
-USE_FLASH_ATTN = os.environ.get("MORPH_FLASH_ATTN", "0") == "1"
-BIASED_ATTENTION_BACKEND = os.environ.get("MORPH_ATTENTION_BACKEND", "sdpa")
-if BIASED_ATTENTION_BACKEND not in {"sdpa", "flex"}:
-    raise ValueError("MORPH_ATTENTION_BACKEND must be 'sdpa' or 'flex'")
-_FLEX_ATTENTION = None
-if BIASED_ATTENTION_BACKEND == "flex":
+
+_PACKED_WITH_GRAD = None
+_PACKED_FORWARD = None
+_EXPAND_TRIANGLE = None
+_PACK_SQUARES = None
+if TRITON_AVAILABLE:
+    from morph.model.layers.packed_attention import expand_triangle as _EXPAND_TRIANGLE
+    from morph.model.layers.packed_attention import (
+        pack_pair_squares as _PACK_SQUARES,
+    )
+    from morph.model.layers.packed_attention import (
+        packed_attention_forward as _PACKED_FORWARD,
+    )
+    from morph.model.layers.packed_attention import (
+        packed_attention_with_grad as _PACKED_WITH_GRAD,
+    )
+
+
+def flash_enabled():
+    return option("FLASH_ATTN", "0") == "1"
+
+
+@cache
+def _flex_attention():
     from torch.nn.attention.flex_attention import flex_attention
 
-    _FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True)
+    return torch.compile(flex_attention, dynamic=True)
 
 
 @cache
@@ -211,17 +238,39 @@ def flash_attention_supported(reference: torch.Tensor) -> bool:
     )
 
 
+class PackedBias(NamedTuple):
+    """Head-major squares with offsets measured in positions per head."""
+
+    values: torch.Tensor
+    starts: torch.Tensor
+
+    def padded(self, lengths, n):
+        """Recover the ordinary bias if a block cannot use packed attention."""
+        pos = torch.arange(n, device=self.values.device)
+        heads = torch.arange(16, device=pos.device)
+        size = lengths[:, None, None, None].long()
+        i, j = pos[None, None, :, None], pos[None, None, None, :]
+        valid = (i < size) & (j < size)
+        start = self.starts[:, None, None, None] * 16
+        indices = start + (heads[None, :, None, None] * size + i) * size + j
+        return self.values[indices.masked_fill(~valid, 0)].masked_fill(
+            ~valid, -torch.inf
+        )
+
+
 def packed_self_attention(
     qkv: torch.Tensor,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
     batch_idx: torch.Tensor,
     *,
-    pair_bias: torch.Tensor | None = None,
+    pair_bias: torch.Tensor | PackedBias | None = None,
+    pair_bias_scale: torch.Tensor | None = None,
     atom_mask: torch.Tensor | None = None,
     dense_slot: torch.Tensor | None = None,
     q_norm: nn.Module | None = None,
     k_norm: nn.Module | None = None,
+    canonical_padding: bool = False,
 ) -> torch.Tensor:
     """Variable-length self-attention on packed sequences.
 
@@ -230,16 +279,96 @@ def packed_self_attention(
         cu_seqlens: (B+1,) int32 cumulative sequence lengths.
         max_seqlen: largest sequence length in the batch (Python int).
         batch_idx: (total_N,) batch assignment, used by the SDPA path.
-        pair_bias: optional dense ``(B, H, N, N)`` additive attention bias.
+        pair_bias: dense ``(B, H, N, N)`` additive bias or packed graph blocks.
+        pair_bias_scale: optional learned multiplier for each attention head.
         atom_mask: optional cached ``(B, N)`` valid-atom mask.
         dense_slot: cached ``compute_dense_index`` scatter map (avoids repadding).
         q_norm: Optional query normalization, fused with CUDA inference packing.
         k_norm: Optional key normalization, fused with CUDA inference packing.
+        canonical_padding: The internal pair bias masks all padding with -inf.
 
     Returns:
         (total_N, H, D)
     """
-    use_flash = pair_bias is None and USE_FLASH_ATTN and flash_attention_supported(qkv)
+    use_flash = pair_bias is None and flash_enabled() and flash_attention_supported(qkv)
+    training = torch.is_grad_enabled()
+    packed = None
+    if training and fast_training():
+        packed = _PACKED_WITH_GRAD
+    elif not training and active_preset() in ("generation", "tfpo"):
+        packed = _PACKED_FORWARD
+    squares = pair_bias if isinstance(pair_bias, PackedBias) else None
+    if squares is not None:
+        pair_bias = squares.values
+    if (
+        packed is not None
+        and (
+            pair_bias_scale is None
+            or (
+                pair_bias is not None
+                and pair_bias_scale.device == qkv.device
+                and pair_bias_scale.shape == (16,)
+            )
+        )
+        and (
+            not training
+            or (
+                pair_bias is not None
+                and pair_bias.is_contiguous()
+                and 0 < max_seqlen <= 128
+                and not torch.are_deterministic_algorithms_enabled()
+            )
+        )
+        and not use_flash
+        and option("ATTENTION_BACKEND", "sdpa") == "sdpa"
+        and qkv.dtype == torch.bfloat16
+        and qkv.shape[1:] == (3, 16, 32)
+        and qkv.is_contiguous()
+        and supports_qkv_packing(qkv, q_norm, k_norm, training=training)
+        and torch.cuda.get_device_capability(qkv.device) == (8, 9)
+        and dense_slot is not None
+        and atom_mask is not None
+        and atom_mask.dtype == torch.bool
+        and atom_mask.device == cu_seqlens.device == qkv.device
+        and cu_seqlens.ndim == 1
+        and cu_seqlens.is_contiguous()
+        and atom_mask.shape == (cu_seqlens.numel() - 1, max_seqlen)
+        and (
+            pair_bias is None
+            or (
+                (
+                    squares is not None
+                    or pair_bias.shape
+                    == (atom_mask.shape[0], 16, max_seqlen, max_seqlen)
+                )
+                and pair_bias.dtype in (torch.bfloat16, torch.float32)
+                and pair_bias.device == qkv.device
+            )
+        )
+    ):
+        return packed(
+            qkv,
+            q_norm.weight,
+            k_norm.weight,
+            cu_seqlens,
+            atom_mask,
+            pair_bias,
+            q_norm.eps,
+            None
+            if pair_bias_scale is None
+            else pair_bias_scale.to(pair_bias.dtype).contiguous(),
+            **(
+                {"starts": squares.starts, "canonical_padding": True}
+                if squares is not None
+                else {"canonical_padding": True}
+                if canonical_padding and pair_bias is not None
+                else {}
+            ),
+        )
+    if squares is not None:
+        pair_bias = squares.padded(cu_seqlens[1:] - cu_seqlens[:-1], max_seqlen)
+    if pair_bias_scale is not None:
+        pair_bias = scale_pair_bias(pair_bias, pair_bias_scale)
     qkv_padded = None
     if dense_slot is not None and atom_mask is not None and not use_flash:
         qkv_padded = pack_normalized_qkv(qkv, cu_seqlens, max_seqlen, q_norm, k_norm)
@@ -282,7 +411,11 @@ def packed_self_attention(
     v = v.transpose(1, 2)
     assert atom_mask is not None
     attn_mask = pair_bias if pair_bias is not None else atom_mask[:, None, None, :]
-    if pair_bias is not None and BIASED_ATTENTION_BACKEND == "flex" and q.is_cuda:
+    if (
+        pair_bias is not None
+        and option("ATTENTION_BACKEND", "sdpa") == "flex"
+        and q.is_cuda
+    ):
         # Torch 2.9 accumulates score-mod buffer gradients in FP32. Keep this
         # differentiable cast so PairBias receives a gradient of its own dtype.
         bias = attn_mask.float()
@@ -290,7 +423,7 @@ def packed_self_attention(
         def score_mod(score, b, h, qi, ki):
             return score + bias[b, h, qi, ki]
 
-        out = _FLEX_ATTENTION(q, k, v, score_mod=score_mod)
+        out = _flex_attention()(q, k, v, score_mod=score_mod)
     else:
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
     out = out.transpose(1, 2)
@@ -337,6 +470,54 @@ class BiasedSelfAttentionBlock(nn.Module):
 # ---------------------------------------------------------------------------
 #  Self-attention pair bias (distance + edge type + optional atom-pair type)
 # ---------------------------------------------------------------------------
+def _save_pair_bias(ctx, inputs, output):
+    ctx.save_for_backward(*inputs)
+
+
+def _pair_bias_backward(ctx, grad):
+    bias, scale = ctx.saved_tensors
+    if torch.is_grad_enabled():
+        # Keep the backward differentiable for higher-order callers.
+        mask = ~torch.isfinite(bias)
+        grad = grad.masked_fill(mask, 0)
+        grad_bias = (grad * scale.view(1, -1, 1, 1)).masked_fill(mask, 0)
+        return grad_bias, (grad * bias.masked_fill(mask, 0)).sum((0, 2, 3))
+    return torch.ops.morph_native.scale_pair_bias_backward(grad, bias, scale)
+
+
+def register_native():
+    torch.library.register_autograd(
+        "morph_native::scale_pair_bias",
+        _pair_bias_backward,
+        setup_context=_save_pair_bias,
+    )
+
+
+def scale_pair_bias(bias: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Apply the learned multiplier without multiplying padded infinities."""
+    scale = scale.to(bias.dtype)
+    if (
+        (
+            (bias.device.type == "cpu" and cpu_enabled())
+            or (bias.is_cuda and cuda_enabled())
+        )
+        and bias.ndim == 4
+        and scale.shape == (bias.shape[1],)
+        and scale.device == bias.device
+        and bias.dtype in (torch.float32, torch.bfloat16)
+        and bias.is_contiguous()
+        and scale.is_contiguous()
+        # Dispatcher autograd supplies reverse mode. Use the differentiable
+        # tensor expression for torch.func transforms and forward-mode duals.
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+    ):
+        return torch.ops.morph_native.scale_pair_bias(bias, scale)
+    invalid = ~torch.isfinite(bias)
+    scaled = bias.masked_fill(invalid, 0) * scale.view(1, -1, 1, 1)
+    return scaled.masked_fill(invalid, -torch.inf)
+
+
 class PairBias(nn.Module):
     """Per-head additive attention bias from distance, edge, and atom-pair type.
 
@@ -387,6 +568,44 @@ class PairBias(nn.Module):
         self.act = nn.GELU(approximate="tanh")
         self.down_proj = nn.Linear(hidden_dim, num_heads, bias=False)
 
+    def _can_fuse_geometry(self, distances):
+        """The generation kernel inlines both linear layers and the activation."""
+        if not (
+            type(self) is PairBias
+            and not self.training
+            and not torch.is_grad_enabled()
+            and type(self.rbf_embedding) is embedding.RBFEmbedding
+            and self.rbf_embedding._can_fuse(distances, generation=True)
+            and type(self.dist_to_hidden) is nn.Linear
+            and type(self.down_proj) is nn.Linear
+            and self.down_proj.bias is None
+            and type(self.act) is nn.GELU
+            and self.act.approximate == "tanh"
+            and "_project_hidden" not in self.__dict__
+            and all(
+                can_reuse_rows(layer)
+                for layer in (
+                    self.rbf_embedding,
+                    self.dist_to_hidden,
+                    self.act,
+                    self.down_proj,
+                )
+            )
+        ):
+            return False
+        return all(
+            t is not None
+            and t.shape == shape
+            and t.device == distances.device
+            and t.dtype == torch.float32
+            and t.is_contiguous()
+            for t, shape in (
+                (self.dist_to_hidden.weight, (32, 64)),
+                (self.dist_to_hidden.bias, (32,)),
+                (self.down_proj.weight, (16, 32)),
+            )
+        )
+
     def _project_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
         """Read out one shared geometry bias per attention head."""
         return self.down_proj(self.act(hidden))
@@ -412,14 +631,16 @@ class PairBias(nn.Module):
         max_seqlen,
         symmetric,
     ):
+        # Keep every indexed dimension adjacent. CUDA index_put otherwise copies
+        # the entire padded bias to and from head-last order for each assignment.
         bias = edge_bias.new_full(
-            (batch_size, self.num_heads, max_seqlen, max_seqlen), -torch.inf
+            (batch_size, max_seqlen, max_seqlen, self.num_heads), -torch.inf
         )
-        bias[batch, :, local, local] = diagonal_bias
-        bias[batch[rows], :, local[rows], local[cols]] = edge_bias
+        bias[batch, local, local] = diagonal_bias
+        bias[batch[rows], local[rows], local[cols]] = edge_bias
         if symmetric:
-            bias[batch[cols], :, local[cols], local[rows]] = edge_bias
-        return bias
+            bias[batch[cols], local[cols], local[rows]] = edge_bias
+        return bias.permute(0, 3, 1, 2).contiguous()
 
     def _edge_hidden(
         self,
@@ -427,9 +648,10 @@ class PairBias(nn.Module):
         rows: torch.Tensor,
         cols: torch.Tensor,
         atom_types: torch.Tensor | None,
+        projected: bool = False,
     ) -> torch.Tensor:
         """Project edge features with the optional unordered atom-pair term."""
-        edge_hidden = self.edge_to_hidden(e_embed)
+        edge_hidden = e_embed if projected else self.edge_to_hidden(e_embed)
         if self.atom_pair_embedding is not None:
             if atom_types is None:
                 raise ValueError(
@@ -451,11 +673,15 @@ class PairBias(nn.Module):
         lengths: torch.Tensor | None = None,
         dense_slot: torch.Tensor | None = None,
         triu_edge_positions: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        compact_embedding: bool = False,
+        canonical_triangle: bool = False,
+        projected_edges: bool = False,
+        packed_squares: bool = False,
+    ) -> tuple[torch.Tensor | PackedBias, torch.Tensor, torch.Tensor]:
         """
         Returns:
-            bias: (B, num_heads, max_seqlen, max_seqlen) additive attention
-                bias, already ``-inf`` at padded pairs so softmax masks them.
+            bias: (B, num_heads, max_seqlen, max_seqlen) additive bias with
+                ``-inf`` at padding, or one unpadded square per graph and head.
             atom_mask: (B, max_seqlen) True at valid atoms (cached for the
                 attention path so it doesn't repad).
             edge_distance_embed: RBF embeddings aligned with ``edge_index`` or,
@@ -464,9 +690,6 @@ class PairBias(nn.Module):
         """
         if lengths is None:
             lengths = torch.bincount(batch, minlength=batch_size)
-        if dense_slot is None:
-            dense_slot = compute_dense_index(batch, batch_size, max_seqlen, lengths)
-        local = dense_slot - batch * max_seqlen
 
         # Runtime molecular graphs are complete and directed without self-edges,
         # so edge_index already enumerates every off-diagonal atom pair. Use it
@@ -480,32 +703,95 @@ class PairBias(nn.Module):
         else:
             rows = full_rows[triu_edge_positions]
             cols = full_cols[triu_edge_positions]
-            selected_e_embed = e_embed[triu_edge_positions]
+            selected_e_embed = (
+                e_embed if compact_embedding else e_embed[triu_edge_positions]
+            )
         edge_distances = (x[rows] - x[cols]).norm(dim=-1)
-        distance_embed = self.rbf_embedding(torch.cat((edge_distances, x.new_zeros(1))))
-        edge_distance_embed = distance_embed[:-1]
-        diagonal_distance_embed = distance_embed[-1:]
+        if (
+            fast_generation()
+            and canonical_triangle
+            and self._can_fuse_geometry(edge_distances)
+        ):
+            extra = self._edge_hidden(
+                selected_e_embed, rows, cols, atom_types, projected_edges
+            )
+            enc = self.rbf_embedding.rbf_encoding
+            linear, norm = (
+                self.rbf_embedding.projection[0],
+                self.rbf_embedding.projection[1],
+            )
+            edge_distance_embed, bias = embedding._project_geometry(
+                edge_distances,
+                enc.rbf_centers,
+                enc.rbf_sigma,
+                linear.weight.bfloat16(),
+                linear.bias,
+                norm.weight,
+                norm.bias,
+                extra.contiguous(),
+                self.dist_to_hidden.weight.bfloat16(),
+                self.dist_to_hidden.bias,
+                self.down_proj.weight.bfloat16(),
+                norm.eps,
+            )
+            edge_bias, diagonal_bias = bias[:-1], bias[-1:]
+        else:
+            distance_embed = self.rbf_embedding(
+                torch.cat((edge_distances, x.new_zeros(1)))
+            )
+            edge_distance_embed = distance_embed[:-1]
+            diagonal_distance_embed = distance_embed[-1:]
 
-        edge_hidden = self.dist_to_hidden(edge_distance_embed)
-        edge_hidden = edge_hidden + self._edge_hidden(
-            selected_e_embed, rows, cols, atom_types
-        ).to(dtype=edge_hidden.dtype)
-        edge_bias = self._project_hidden(edge_hidden)
-        diagonal_bias = self._project_hidden(
-            self.dist_to_hidden(diagonal_distance_embed)
-        )
+            edge_hidden = self.dist_to_hidden(edge_distance_embed)
+            edge_hidden = edge_hidden + self._edge_hidden(
+                selected_e_embed, rows, cols, atom_types, projected_edges
+            ).to(dtype=edge_hidden.dtype)
+            edge_bias = self._project_hidden(edge_hidden)
+            diagonal_bias = self._project_hidden(
+                self.dist_to_hidden(diagonal_distance_embed)
+            )
 
-        bias = self._scatter_bias(
-            edge_bias,
-            diagonal_bias,
-            batch,
-            local,
-            rows,
-            cols,
-            batch_size,
-            max_seqlen,
-            triu_edge_positions is not None,
-        )
+        if (
+            packed_squares
+            and fast_training()
+            and _PACK_SQUARES is not None
+            and triu_edge_positions is not None
+            and edge_bias.is_cuda
+            and self.num_heads == 16
+            and edge_bias.dtype in (torch.bfloat16, torch.float32)
+        ):
+            bias = PackedBias(
+                *_PACK_SQUARES(
+                    edge_bias, diagonal_bias, lengths, max_seqlen, x.shape[0]
+                )
+            )
+        elif (
+            canonical_triangle
+            and triu_edge_positions is not None
+            and active_preset() in ("generation", "tfpo")
+            and _EXPAND_TRIANGLE is not None
+            and not torch.is_grad_enabled()
+            and edge_bias.is_cuda
+            and self.num_heads == 16
+            and max_seqlen <= 128
+            and edge_bias.dtype in (torch.bfloat16, torch.float32)
+        ):
+            bias = _EXPAND_TRIANGLE(edge_bias, diagonal_bias, lengths, max_seqlen)
+        else:
+            if dense_slot is None:
+                dense_slot = compute_dense_index(batch, batch_size, max_seqlen, lengths)
+            local = dense_slot - batch * max_seqlen
+            bias = self._scatter_bias(
+                edge_bias,
+                diagonal_bias,
+                batch,
+                local,
+                rows,
+                cols,
+                batch_size,
+                max_seqlen,
+                triu_edge_positions is not None,
+            )
         atom_mask = torch.arange(max_seqlen, device=x.device).unsqueeze(
             0
         ) < lengths.unsqueeze(1)

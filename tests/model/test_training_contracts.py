@@ -1,5 +1,7 @@
 """Loss contracts retain per-graph weighting and zero-gradient dependencies."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -7,7 +9,34 @@ from morph.dataset.core.atomic_data import batch_from_flat
 from morph.dataset.core.insertion_targets import InsertionTargets
 from morph.dataset.core.representation import Representation
 from morph.model.lightning._training import TrainingMixin
+from morph.model.losses.functional import class_loss
 from morph.utils.loss_accumulation import LossAccumulator, LossTerm, UnifiedWeightedLoss
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_fixed_size_supervision_preserves_counts_and_gradients(monkeypatch, empty):
+    torch.manual_seed(119)
+    batch = torch.tensor([0, 0, 0, 2, 3, 3])
+    valid = torch.tensor([True, False, True, False, False, True])
+    if empty:
+        valid.zero_()
+    targets = torch.tensor([0, 50, 1, 50, 50, 1])
+    weights = torch.tensor([0.2, 1.5])
+    logits = torch.randn(6, 2, requires_grad=True)
+    coords = torch.randn(6, 3, requires_grad=True)
+    clean = SimpleNamespace(x=torch.randn(6, 3).masked_fill(~valid[:, None], torch.nan))
+    mols = SimpleNamespace(batch=batch, num_graphs=4)
+
+    def run(flag):
+        monkeypatch.setenv("MORPH_PERFORMANCE", "training" if flag == "1" else "off")
+        ce, mask = class_loss(
+            logits, targets, weights, valid, batch, 4, reduction="none"
+        )
+        pos = TrainingMixin()._position_loss(coords, clean, mols, valid)
+        grads = torch.autograd.grad(ce.sum() + pos.values.sum(), (logits, coords))
+        return ce, mask, pos.values, pos.graph_mask, grads
+
+    torch.testing.assert_close(run("1"), run("0"))
 
 
 def test_atom_action_loss_is_weighted_before_graph_averaging():

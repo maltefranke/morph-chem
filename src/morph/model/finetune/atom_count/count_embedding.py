@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from morph.model.backbones.conditional_dit import ConditionalDiTBackboneWithHeads
+from morph.model.backbones.dit import accepts_training_rows
 from morph.model.finetune.atom_count.atom_count import atom_count_delta
 from morph.model.layers.embedding import ExtrapolatableCountEmbedding
 
@@ -43,13 +44,18 @@ class FourierAtomCountDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
             max_count=delta_scale,
         )
 
-    def forward(self, mols_t, t, max_seqlen=None):
+    @accepts_training_rows
+    def forward(
+        self, mols_t, t, max_seqlen=None, *, class_edges=None, insertion_rows=None
+    ):
         """Recompute the signed delta and supply the graph-conditioning port."""
         return super().forward(
             mols_t,
             t,
             max_seqlen=max_seqlen,
             graph_cond=self.delta_embedding(atom_count_delta(mols_t)),
+            class_edges=class_edges,
+            insertion_rows=insertion_rows,
         )
 
     def _load_from_state_dict(self, state_dict, prefix, *args):

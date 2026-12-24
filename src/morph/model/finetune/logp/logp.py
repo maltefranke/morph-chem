@@ -3,6 +3,7 @@
 from torch import nn
 
 from morph.model.backbones.conditional_dit import ConditionalDiTBackboneWithHeads
+from morph.model.backbones.dit import accepts_training_rows
 from morph.model.finetune.base import LightningModuleRatesFinetune
 from morph.utils.metrics.logp import LogPMetrics
 
@@ -18,7 +19,10 @@ class LogPDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
             nn.Linear(logp_hidden_dim, int(kwargs["backbone_model_args"]["d_model"])),
         )
 
-    def forward(self, mols_t, t, max_seqlen=None):
+    @accepts_training_rows
+    def forward(
+        self, mols_t, t, max_seqlen=None, *, class_edges=None, insertion_rows=None
+    ):
         """Reuse the absolute request after every insertion and deletion."""
         requested = getattr(mols_t, "target_logp", None)
         if requested is None or requested.shape != (mols_t.num_graphs,):
@@ -28,6 +32,8 @@ class LogPDiTBackboneWithHeads(ConditionalDiTBackboneWithHeads):
             t,
             max_seqlen=max_seqlen,
             graph_cond=self.logp_embedding(requested.float().unsqueeze(-1)),
+            class_edges=class_edges,
+            insertion_rows=insertion_rows,
         )
 
     def freeze_pretrained(self):

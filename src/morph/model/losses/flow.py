@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from morph.dataset.core.insertion_data import InsertedAtoms
+from morph.model.layers.heads import InsertionEdgeHead
 from morph.model.losses.functional import (
     class_loss,
     do_action_loss,
@@ -12,7 +13,7 @@ from morph.model.losses.functional import (
     unimodal_insertion_loss,
     zero_dependency,
 )
-from morph.utils.graph_math import unsorted_segment_mean_and_count
+from morph.utils.graph_math import unsorted_segment_mean_and_count, use_static_losses
 from morph.utils.loss_accumulation import LossTerm
 
 
@@ -178,21 +179,35 @@ class FlowLossMixin:
             # state's topology, and collation preserves that ordering. Select the
             # shared upper triangle directly instead of sorting both edge sets.
             edge_index = mols_t.edge_index
-            # Boolean gathers each perform a synchronizing nonzero on CUDA.
-            # Derive the shared index once for all six edge tensors.
-            upper = (edge_index[0] < edge_index[1]).nonzero(as_tuple=True)[0]
-            edge_index_triu = edge_index[:, upper]
-            e_batch_triu = mols_t.batch[edge_index_triu[0]]
-            e_pred_triu = e_pred[upper]
-            do_sub_e_head_triu = do_sub_e_head[upper]
-            e_target_triu = mols_1.e[upper]
+            compact = "class_edges" in preds
+            # The native training transfer emits one upper row per decision,
+            # already in logit order. Only trust that order for the same layout.
+            if (
+                compact
+                and hasattr(mols_t, "_training_upper")
+                and preds["full_to_triu"] is mols_t._training_inverse
+            ):
+                upper = mols_t._training_upper
+                do_sub_e_head_triu = do_sub_e_head
+            else:
+                upper_mask = edge_index[0] < edge_index[1]
+                if compact and use_static_losses():
+                    upper = torch.nonzero_static(
+                        upper_mask, size=do_sub_e_head.shape[0]
+                    ).flatten()
+                else:
+                    upper = upper_mask.nonzero(as_tuple=True)[0]
+                decision_rows = preds["full_to_triu"][upper] if compact else upper
+                do_sub_e_head_triu = do_sub_e_head[decision_rows]
             do_sub_e_target_triu = mols_t.lambda_e_sub[upper]
 
             # Supervise edge classes only on substituted, non-deletion edges.
             # Edges where either endpoint is scheduled for deletion are excluded:
             # their targets are frozen to the source value, so supervising e_pred
             # would train it to predict prior edge types — the wrong signal.
-            _src_idx, _dst_idx = edge_index_triu
+            class_rows = preds["class_edges"] if compact else upper
+            _src_idx, _dst_idx = edge_index[:, class_rows]
+            e_batch_triu = mols_t.batch[edge_index[0, upper] if compact else _src_idx]
             non_del_edge_mask = ~to_delete_mask[_src_idx] & ~to_delete_mask[_dst_idx]
             if exclusion_mask is not None:
                 # Exclude edges where BOTH endpoints are excluded (matches inference
@@ -209,13 +224,15 @@ class FlowLossMixin:
                 reduction="none",
             )
 
-            to_sub_edge_mask = (non_del_edge_mask) & (do_sub_e_target_triu > 0.0)
+            # The compact caller already selected positive upper-triangle rows.
+            if not compact:
+                non_del_edge_mask = non_del_edge_mask & (do_sub_e_target_triu > 0.0)
             sub_e_class_loss, sub_e_batch_mask = class_loss(
-                e_pred_triu,
-                e_target_triu,
+                e_pred if compact else e_pred[upper],
+                mols_1.e[class_rows],
                 self.edge_token_weights,
-                to_sub_edge_mask,
-                e_batch_triu,
+                non_del_edge_mask,
+                mols_t.batch[_src_idx] if compact else e_batch_triu,
                 mols_t.num_graphs,
                 reduction="none",
             )
@@ -263,7 +280,10 @@ class FlowLossMixin:
         )
         if ins_targets.spawn_node_idx.numel() > 0:
             state = self._insertion_content_loss(
-                preds["insertion_head"], ins_targets, mols_t
+                preds["insertion_head"],
+                ins_targets,
+                mols_t,
+                selected="insertion_rows" in preds,
             )
             edges = self._insertion_edge_losses(
                 preds, ins_targets, mols_t, existing_endpoint_mask
@@ -282,7 +302,9 @@ class FlowLossMixin:
             **edges,
         }
 
-    def _insertion_content_loss(self, insertion_pred, ins_targets, mols_t):
+    def _insertion_content_loss(
+        self, insertion_pred, ins_targets, mols_t, *, selected=False
+    ):
         """Supervise nearest insertions or all mixture targets, then reduce by graph."""
         spawn_node_idx = ins_targets.spawn_node_idx
         if self.insertion_head_mode == "unimodal":
@@ -290,11 +312,14 @@ class FlowLossMixin:
             # single nearest pending insertion (no mixture marginalization).
             node_idx = ins_targets.nearest_node_idx
             ins_idx = ins_targets.nearest_ins_idx
-            uni_dict_pred = {
-                "mu": insertion_pred["mu"][node_idx],
-                "a_logits": insertion_pred["a_logits"][node_idx],
-                "c_logits": insertion_pred["c_logits"][node_idx],
-            }
+            uni_dict_pred = (
+                insertion_pred
+                if selected
+                else {
+                    key: insertion_pred[key][node_idx]
+                    for key in ("mu", "a_logits", "c_logits")
+                }
+            )
 
             uni_loss, uni_components = unimodal_insertion_loss(
                 uni_dict_pred,
@@ -338,13 +363,14 @@ class FlowLossMixin:
             )
         else:
             # Each pending insertion is supervised at its assigned spawning node.
-            gmm_pred = {
-                "mu": insertion_pred["mu"][spawn_node_idx],
-                "sigma": insertion_pred["sigma"][spawn_node_idx],
-                "pi": insertion_pred["pi"][spawn_node_idx],
-                "a_probs": insertion_pred["a_probs"][spawn_node_idx],
-                "c_probs": insertion_pred["c_probs"][spawn_node_idx],
-            }
+            gmm_pred = (
+                insertion_pred
+                if selected
+                else {
+                    key: insertion_pred[key][spawn_node_idx]
+                    for key in ("mu", "sigma", "pi", "a_probs", "c_probs")
+                }
+            )
 
             gmm_loss, _ = typed_gmm_loss(
                 gmm_pred,
@@ -396,6 +422,13 @@ class FlowLossMixin:
         ins_feats = InsertedAtoms(
             ins_targets.positions, ins_targets.atom_types, ins_targets.charge_types
         )
+        # The interpolator records one spawn per future node. Reuse those
+        # features across bonds only if each occurrence has the same embedding.
+        indexed = (
+            "insertion_rows" in preds
+            and type(self.model.ins_edge_head) is InsertionEdgeHead
+            and not self.model.ins_edge_head._rbf_has_dropout
+        )
 
         # Insertion-edge prediction is only meaningful when chemical bonds
         # are part of the representation. In non-topology modes, skip the
@@ -412,16 +445,25 @@ class FlowLossMixin:
             # Get edge predictions using the insertion edge head. Empty
             # supervision masks are handled tensor-natively by class_loss;
             # branching on ``.any()`` here would synchronize the GPU.
-            ins_edge_logits = self.model.predict_inserted_to_existing_edges(
-                mols_t=mols_t,
-                out_dict=preds,
-                spawn_node_idx=spawn_idx,
-                existing_node_idx=existing_idx,
-                # Gather per-edge inserted attrs from canonical future nodes.
-                # NOTE predict edge types for future nodes, not current nodes
-                # NOTE then at inference we will adjust to current noise level
-                ins=ins_feats[ins_targets.bonds_to_existing.inserted_idx],
-            )
+            inserted_idx = ins_targets.bonds_to_existing.inserted_idx
+            if indexed:
+                ins_edge_logits = self.model.ins_edge_head(
+                    preds["h_latent"],
+                    mols_t.x,
+                    mols_t.a,
+                    ins_targets.spawn_node_idx,
+                    existing_idx,
+                    ins_feats,
+                    insertion_index=inserted_idx,
+                )
+            else:
+                ins_edge_logits = self.model.predict_inserted_to_existing_edges(
+                    mols_t=mols_t,
+                    out_dict=preds,
+                    spawn_node_idx=spawn_idx,
+                    existing_node_idx=existing_idx,
+                    ins=ins_feats[inserted_idx],
+                )
             if ins_edge_logits is not None and ins_edge_logits.numel() > 0:
                 # Reuse the shared class loss helper (same masking +
                 # per-graph averaging) to compute insertion edge loss.
@@ -440,15 +482,24 @@ class FlowLossMixin:
         if self.representation.requires_topology and spawn_src_ii.numel() > 0:
             edges_ii_src = ins_targets.bonds_between_inserted.src_idx
             edges_ii_dst = ins_targets.bonds_between_inserted.dst_idx
-            predictor = self.model.predict_inserted_to_inserted_edges
-            ins_ii_logits = predictor(
-                mols_t=mols_t,
-                out_dict=preds,
-                spawn_src_idx=spawn_src_ii,
-                spawn_dst_idx=spawn_dst_ii,
-                src=ins_feats[edges_ii_src],
-                dst=ins_feats[edges_ii_dst],
-            )
+            if indexed:
+                ins_ii_logits = self.model.ins_edge_head.indexed_pairs(
+                    preds["h_latent"],
+                    mols_t.x,
+                    ins_targets.spawn_node_idx,
+                    ins_feats,
+                    edges_ii_src,
+                    edges_ii_dst,
+                )
+            else:
+                ins_ii_logits = self.model.predict_inserted_to_inserted_edges(
+                    mols_t=mols_t,
+                    out_dict=preds,
+                    spawn_src_idx=spawn_src_ii,
+                    spawn_dst_idx=spawn_dst_ii,
+                    src=ins_feats[edges_ii_src],
+                    dst=ins_feats[edges_ii_dst],
+                )
             if ins_ii_logits is not None and ins_ii_logits.numel() > 0:
                 # Both future endpoints survive, so all pairs are supervised
                 # regardless of either spawning atom's deletion/retention mask.
@@ -469,12 +520,21 @@ class FlowLossMixin:
 
     def _position_loss(self, x_pred, mols_1, mols_t, position_mask):
         """Per-graph coordinate MSE over the selected supervised nodes."""
-        # The graph-preserving dependency below handles an empty selection.
-        x_loss = F.mse_loss(
-            x_pred[position_mask], mols_1.x[position_mask], reduction="none"
-        )
+        if use_static_losses():
+            # Apply the mask before MSE so excluded coordinates cannot enter
+            # the gradient even if their targets are nonfinite.
+            pred = x_pred.masked_fill(~position_mask[:, None], 0)
+            target = mols_1.x.masked_fill(~position_mask[:, None], 0)
+            batch, mask = mols_t.batch, position_mask
+        else:
+            index = position_mask.nonzero(as_tuple=True)[0]
+            pred, target, batch = x_pred[index], mols_1.x[index], mols_t.batch[index]
+            mask = None
         x_loss, supervised_count = unsorted_segment_mean_and_count(
-            x_loss, mols_t.batch[position_mask], mols_t.num_graphs
+            F.mse_loss(pred, target, reduction="none"),
+            batch,
+            mols_t.num_graphs,
+            mask=mask,
         )
         x_batch_mask = supervised_count > 0
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 
 from morph.dataset.core.atomic_data import make_chem_atomic
+from morph.dataset.core.lmdb import MolecularLMDBDataset
 from morph.dataset.core.properties import load_property_array
 from morph.dataset.core.representation import Capabilities
+from morph.native import cpu_enabled
 from morph.utils.rdkit_utils import IDX_BOND_MAP
 from morph.utils.vocab_utils import z_to_atom_types
 
@@ -99,16 +103,33 @@ class TokenizedDecodeMixin:
     def _decode_to_lean(self, data, index: int):
         """Decode one stored, centered conformer into token indices."""
         coord = data.pos - data.pos.mean(dim=0)
-        if self.distributions.coordinate_std is not None:
-            coord = coord / self.distributions.coordinate_std
+        std = self.distributions.coordinate_std
+        if std is not None:
+            coord = coord / std
 
+        z, edges = data.z.long(), data.edge_attr.long()
+        charges = data.charges.long() - self._charge_min
+        if (
+            cpu_enabled()
+            and z.device.type == edges.device.type == charges.device.type == "cpu"
+        ):
+            atoms, bonds, classes = torch.ops.morph_native.decode_tokens(
+                z,
+                edges,
+                charges,
+                self._z_to_atom_idx,
+                self._bond_to_idx,
+                self._charge_to_idx,
+            )
+        else:
+            atoms = _lookup_tokens(z, self._z_to_atom_idx, "atom")
+            bonds = _lookup_tokens(edges, self._bond_to_idx, "bond")
+            classes = _lookup_tokens(charges, self._charge_to_idx, "charge")
         return make_chem_atomic(
             x=coord,
-            a=_lookup_tokens(data.z.long(), self._z_to_atom_idx, "atom"),
-            e=_lookup_tokens(data.edge_attr.long(), self._bond_to_idx, "bond"),
-            c=_lookup_tokens(
-                data.charges.long() - self._charge_min, self._charge_to_idx, "charge"
-            ),
+            a=atoms,
+            e=bonds,
+            c=classes,
             edge_index=data.edge_index,
             **self._build_conditions(data, index),
         )
@@ -151,7 +172,21 @@ class TokenizedMolecularDatasetMixin(TokenizedDecodeMixin):
             raise RuntimeError(
                 "A vocab and distributions are required; use .get() for raw data"
             )
-        return self._decode_to_lean(super().__getitem__(index), index)
+        read = super().__getitem__
+        decode = self._decode_to_lean
+        if (
+            getattr(read, "__func__", None) is MolecularLMDBDataset.__getitem__
+            and getattr(self._build_conditions, "__func__", None)
+            is TokenizedDecodeMixin._build_conditions
+            and getattr(decode, "__func__", None)
+            is TokenizedDecodeMixin._decode_to_lean
+        ):
+            # Standard GEOM and ChEMBL decoders read only stored fields.
+            # Custom readers and task hooks still receive the PyG object.
+            data = SimpleNamespace(**self._read_fields(index))
+        else:
+            data = read(index)
+        return decode(data, index)
 
     def get(self, index):
         """Read raw fields without dispatching through tokenized indexing."""

@@ -10,12 +10,15 @@ from omegaconf import OmegaConf
 from torch_geometric.utils import scatter
 
 import morph.model.backbones.dit as dit
+import morph.model.layers.heads as heads
+from morph.dataset.core.insertion_data import InsertedAtoms
 from morph.model.backbones.conditional_dit import ConditionalDiTBackbone
 from morph.model.backbones.dit import (
     DiTBlock,
     ResidualCoordinateReadout,
     SymmetricEdgeDecoder,
 )
+from morph.model.layers import symmetric_edges
 from morph.model.layers.attention import PairBias
 from morph.model.lightning.base import LightningModuleRates
 from morph.utils.graph_math import batched_triu_edge_layout
@@ -26,6 +29,252 @@ from ._helpers import (
     _layer_bias_backbone,
     _rbf_args,
 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n_selected", [0, 43, 133])
+def test_fused_bond_readout_gradients(n_selected):
+    torch.manual_seed(817)
+    norm = torch.nn.LayerNorm(256, eps=2e-5, device="cuda")
+    with torch.no_grad():
+        norm.weight.uniform_(0.2, 1.8)
+        norm.bias.normal_()
+    x = torch.randn(133, 256, device="cuda", dtype=torch.bfloat16)
+    x[1] = 0
+    x.requires_grad_()
+    rows = torch.randperm(x.shape[0], device=x.device)[:n_selected]
+    a, b = [torch.randn(256, device=x.device, requires_grad=True) for _ in range(2)]
+    y = torch.nn.functional.gelu(norm(x.float()))
+
+    def rms(t, w):
+        return torch.nn.functional.rms_norm(t, (256,), w, eps=1e-6).bfloat16()
+
+    ref = rms(y, a), rms(y[rows], b)
+    actual = dit.bond_readout_inputs(x, norm, (a, b, rows, 1e-6))
+    rotation = tuple(torch.randn_like(z) for z in ref)
+
+    def grads(outputs):
+        return torch.autograd.grad(outputs, (x, norm.weight, norm.bias, a, b), rotation)
+
+    for got, want in zip(actual + grads(actual), ref + grads(ref), strict=True):
+        torch.testing.assert_close(got, want, rtol=0.009, atol=2e-4)
+        assert (got.float() - want.float()).norm() <= 0.001 * want.float().norm() + 1e-4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_reduced_endpoints_match_scattered_gradients():
+    torch.manual_seed(924)
+    lengths = (1, 13, 0, 33, 65)
+    counts = torch.tensor(lengths, device="cuda")
+    start = counts.cumsum(0) - counts
+    sizes = counts * (counts - 1) // 2
+    layout = torch.stack(
+        (start, counts, sizes.cumsum(0) - sizes), dim=1
+    ).repeat_interleave(counts, dim=0)
+    pairs = torch.cat(
+        [
+            torch.triu_indices(n, n, 1, device="cuda") + start[g]
+            for g, n in enumerate(lengths)
+        ],
+        1,
+    )
+    # The representative of a symmetric pair can be in either direction.
+    pairs[:, ::2] = pairs.flip(0)[:, ::2]
+    edges = pairs.shape[1]
+    decoder = SymmetricEdgeDecoder(256, 128, 64, 256, 256).cuda()
+    h = torch.randn(sum(lengths), 256, device="cuda")
+    h[1] = h[2]
+    h.requires_grad_()
+    table = torch.randn(4, 128, device="cuda", requires_grad=True)
+    tokens = torch.randint(3, (edges,), device="cuda")
+    d = torch.randn(edges, 64, device="cuda", requires_grad=True)
+
+    def run(info):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            return decoder(
+                h, (pairs[0], pairs[1]), (tokens, table), d, node_layout=info
+            )
+
+    ref = run(None)
+    result = run(layout)
+    torch.testing.assert_close(result, ref)
+    direction = torch.randn_like(ref)
+
+    def grads(y):
+        return torch.autograd.grad(y, (h, d, table, *decoder.parameters()), direction)
+
+    for g, r in zip(grads(result), grads(ref), strict=True):
+        assert torch.isfinite(g).all()
+        assert (g.float() - r.float()).norm() <= 0.005 * r.float().norm() + 1e-4
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_factored_decoders_match_values_and_derivatives(monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(502)
+    # Exercise the GEOM widths, repeated endpoints, absent token types, and
+    # nonidentity affine LayerNorm parameters on both sides of a tile boundary.
+    dtype = torch.float64 if device == "cpu" else torch.float32
+    options = {"device": device, "dtype": dtype}
+    edge = SymmetricEdgeDecoder(256, 128, 64, 256, 256).to(**options)
+    ins_head = heads.InsertionEdgeHead(256, 4, 10, 5, 256).to(**options)
+    with torch.no_grad():
+        for norm in (edge.output[0], ins_head.edge_mlp[0]):
+            norm.weight.uniform_(0.2, 1.8)
+            norm.bias.normal_()
+    h = torch.randn(31, 256, **options, requires_grad=True)
+    i, j = torch.triu_indices(31, 31, 1, device=device)
+    tokens = torch.randint(3, (i.numel(),), device=device)
+    table = torch.randn(4, 128, **options, requires_grad=True)
+    rbf = torch.randn(i.numel(), 64, **options, requires_grad=True)
+    spawn = torch.tensor([0, 3, 3, 8, 30], device=device)
+    local = torch.arange(5, device=device).repeat_interleave(31)
+    existing = torch.arange(31, device=device).repeat(5)
+    positions = torch.randn(31, 3, **options, requires_grad=True)
+    atoms = torch.randint(10, (31,), device=device)
+    inserted = InsertedAtoms(
+        torch.randn(5, 3, **options, requires_grad=True),
+        torch.randint(10, (5,), device=device),
+        torch.randint(5, (5,), device=device),
+    )
+
+    def run(factored):
+        monkeypatch.setattr(heads, "fast_training", lambda: factored)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+            bonds = (tokens, table) if factored else table[tokens]
+            normal = edge(h, (i, j), bonds, rbf)
+            insertions = ins_head(
+                h, positions, atoms, spawn, existing, inserted, insertion_index=local
+            )
+        return normal, insertions
+
+    expected, actual = run(False), run(True)
+    params = (
+        h,
+        table,
+        rbf,
+        *edge.parameters(),
+        *ins_head.edge_mlp.parameters(),
+        *ins_head.rbf_embedding.parameters(),
+        positions,
+        inserted.x,
+    )
+    direction = tuple(torch.randn_like(x) for x in expected)
+
+    def gradients(out):
+        grad = torch.autograd.grad(out, params, direction, allow_unused=True)
+        assert grad[-2:] == (None, None)  # Targets stay detached.
+        assert all(g is not None for g in grad[:-2])
+        return grad[:-2]
+
+    for ref, got in zip(
+        (*expected, *gradients(expected)), (*actual, *gradients(actual)), strict=True
+    ):
+        if device == "cpu":
+            torch.testing.assert_close(got, ref, rtol=1e-9, atol=1e-10)
+        else:
+            assert got.dtype == ref.dtype
+            error = (got.float() - ref.float()).norm()
+            assert error <= 0.04 * ref.float().norm() + 1e-6
+
+
+@torch.inference_mode()
+def test_compiled_decoder_tracks_saved_determinism_mode():
+    decoder = SymmetricEdgeDecoder(8, 4, 3, 8, 8)
+    h = torch.randn(5, 8)
+    edges = torch.triu_indices(5, 5, 1)
+    tokens, table = torch.arange(10) % 3, torch.randn(3, 4)
+    distance = torch.randn(10, 3)
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def predict(h, tokens, table):
+        output = decoder(h, edges, (tokens, table), distance)
+        return output, dit.can_factor_projection(decoder.output)
+
+    original = torch.get_deterministic_debug_mode()
+    try:
+        for mode, expected in (("warn", True), ("error", False), ("default", True)):
+            torch.set_deterministic_debug_mode(mode)
+            output, enabled = predict(h, tokens, table)
+            assert enabled is expected
+            torch.testing.assert_close(
+                output, decoder(h, edges, table[tokens], distance)
+            )
+    finally:
+        torch.set_deterministic_debug_mode(original)
+
+
+def test_factored_decoder_handles_hooks_empty_inputs_and_updates(monkeypatch):
+    torch.manual_seed(13)
+    model = SymmetricEdgeDecoder(12, 8, 3, 16, 6)
+    restored = copy.deepcopy(model)
+    state = model.state_dict()
+    h = torch.randn(5, 12)
+    edges = torch.triu_indices(5, 5, 1)
+    table = torch.randn(4, 8)
+    tokens = torch.arange(10) % 4
+    rbf = torch.randn(10, 3)
+    for n in (0, 1, 10):
+        index = edges[:, :n]
+        selected = tokens[:n]
+        dense = model(h, index, table[selected], rbf[:n])
+        fast = model(h, index, (selected, table), rbf[:n])
+        reversed_edges = model(h, index.flip(0), (selected, table), rbf[:n])
+        torch.testing.assert_close(fast, dense)
+        torch.testing.assert_close(reversed_edges, fast, atol=0, rtol=0)
+    assert state.keys() == model.state_dict().keys()
+    with torch.no_grad():
+        model.output[0].weight.mul_(0.5)
+        model.output[1].bias.add_(torch.randn(16))
+    restored.load_state_dict(model.state_dict(), strict=True)
+    ref = restored(h, edges, table[tokens], rbf)
+    torch.testing.assert_close(model(h, edges, (tokens, table), rbf), ref)
+    seen = []
+    with model.output[0].register_forward_hook(lambda *args: seen.append(True)):
+        torch.testing.assert_close(model(h, edges, (tokens, table), rbf), ref)
+    assert seen == [True]
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    torch.testing.assert_close(
+        model(h, edges, (tokens, table), rbf), ref, atol=0, rtol=0
+    )
+    monkeypatch.setattr(
+        torch, "is_deterministic_algorithms_warn_only_enabled", lambda: True
+    )
+    assert not dit.can_factor_projection(model.output)
+    with torch.inference_mode():
+        assert dit.can_factor_projection(model.output)
+        monkeypatch.setattr(
+            torch, "is_deterministic_algorithms_warn_only_enabled", lambda: False
+        )
+        assert not dit.can_factor_projection(model.output)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grouped_adaln_preserves_block_output_and_gradients(monkeypatch, dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(49)
+    block = DiTBlock(64, 4).cuda().to(dtype)
+    # Include a singleton and a graph crossing the Triton reduction tile.
+    lengths = torch.tensor([1, 33, 8], device="cuda")
+    batch = torch.repeat_interleave(torch.arange(3, device="cuda"), lengths)
+    offsets = torch.tensor([0, 1, 34, 42], dtype=torch.int32, device="cuda")
+    x = torch.randn(42, 64, device="cuda", dtype=dtype, requires_grad=True)
+    condition = torch.randn(3, 64, device="cuda", dtype=dtype, requires_grad=True)
+    upstream = torch.randn_like(x)
+
+    def evaluate(grouped):
+        monkeypatch.setattr(dit, "grouped_adaln_enabled", lambda: grouped)
+        out = block(x, condition, batch, offsets, 33)
+        gradients = torch.autograd.grad(
+            out, (x, condition, *block.parameters()), upstream
+        )
+        return out, gradients
+
+    expected = evaluate(False)
+    actual = evaluate(True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_swiglu_matches_four_x_gelu_weight_budget():
@@ -262,7 +511,7 @@ def test_edge_decoder_loads_legacy_weights_without_changing_outputs_or_gradients
         monkeypatch.setattr(
             dit,
             "normalized_edge_features",
-            lambda p, edges, edge, distance, norm: norm(
+            lambda p, edges, edge, distance, norm, **kwargs: norm(
                 pair_features(p, edges, edge, distance)
             ),
         )
@@ -635,3 +884,110 @@ def test_zero_and_negative_scales_keep_padded_attention_gradients_finite():
         grad = block.geometry_scale.grad
         assert torch.isfinite(grad).all()
         assert (grad.abs() > 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_bond_coefficient_totals(compiled):
+    # Exact integer sums expose missing, duplicated and invalid tail rows.
+    total = symmetric_edges._totals
+    if compiled:
+        total = torch.compile(total, fullgraph=True, dynamic=True)
+    for count in (1, 1024, 1025, 3071):
+        i = torch.arange(count, device="cuda")
+        tokens = torch.where(i % 11 == 0, i % 4, 0)
+        coef = torch.stack((i % 7 - 3, i % 13 - 6), dim=1).float()
+        expected = torch.stack([coef[tokens == t].sum(0) for t in range(4)])
+        torch.testing.assert_close(total(tokens, coef), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_recomputed_pair_readout_gradients(compiled, monkeypatch):
+    torch.manual_seed(400)
+    n = 37
+    i, j = torch.triu_indices(n, n, 1, device="cuda")
+    pairs = i.numel()
+    layout = torch.tensor([[0, n, 0]], device="cuda").repeat(n, 1)
+    nodes = torch.randn(n, 256, device="cuda", requires_grad=True)
+    types = torch.randn(4, 128, device="cuda", requires_grad=True)
+    tokens = torch.randint(4, (pairs,), device="cuda")
+    distances = torch.randn(pairs, 64, device="cuda", requires_grad=True)
+    gamma, beta = [
+        torch.randn(256, device="cuda", requires_grad=True) for _ in range(2)
+    ]
+    decoder = SymmetricEdgeDecoder(256, 128, 64, 256, 256).cuda()
+    with torch.no_grad():
+        decoder.output[0].bias.normal_(std=0.3)
+        decoder.output[2].weight.uniform_(0.25, 1.5)
+    args = (nodes, types, distances, gamma, beta, *decoder.parameters())
+
+    def run(a, b, d, rows):
+        return decoder(
+            a,
+            (i, j),
+            (tokens, b),
+            d,
+            node_layout=layout,
+            readout=(gamma, beta, rows, 1e-6),
+        )
+
+    kernel = torch.compile(run, dynamic=True, fullgraph=True) if compiled else run
+    for size in (201, 0):
+        rows = torch.randperm(pairs, device="cuda")[:size]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            monkeypatch.setattr(dit, "fast_training", lambda: False)
+            ref = run(nodes, types, distances, rows)
+            monkeypatch.setattr(dit, "fast_training", lambda: True)
+            got = kernel(nodes, types, distances, rows)
+        direction = tuple(torch.randn_like(t) for t in ref)
+        for x, y in zip(
+            got + torch.autograd.grad(got, args, direction),
+            ref + torch.autograd.grad(ref, args, direction),
+            strict=True,
+        ):
+            assert torch.isfinite(x).all()
+            assert (x.float() - y.float()).norm() < 0.012 * y.float().norm() + 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_adaln_block_preserves_hooks_and_gradients(monkeypatch):
+    torch.manual_seed(121)
+    block = DiTBlock(512, 16).cuda()
+    lengths = torch.tensor([1, 33, 8], device="cuda")
+    batch = torch.repeat_interleave(torch.arange(3, device="cuda"), lengths)
+    offsets = torch.tensor([0, 1, 34, 42], dtype=torch.int32, device="cuda")
+    x = torch.randn(42, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    c = torch.randn(3, 512, device="cuda", requires_grad=True)
+    upstream = torch.randn_like(x)
+    # Keep the feed-forward path identical while toggling adaptive normalization.
+    monkeypatch.setenv("MORPH_PERFORMANCE", "training")
+    norm, residual = dit.training_conditioning
+
+    def evaluate():
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = block(x, c, batch, offsets, 33)
+        return (y, *torch.autograd.grad(y, (x, c, *block.parameters()), upstream))
+
+    monkeypatch.setattr(dit, "training_conditioning", None)
+    reference = evaluate()
+    calls = []
+
+    def observe(*args):
+        calls.append(args[0].shape)
+        return norm(*args)
+
+    monkeypatch.setattr(dit, "training_conditioning", (observe, residual))
+    actual = evaluate()
+    assert calls == [x.shape, x.shape]
+    for got, expected in zip(actual, reference, strict=True):
+        assert torch.isfinite(got).all()
+        assert (
+            got.float() - expected.float()
+        ).norm() < 0.02 * expected.float().norm() + 1e-5
+
+    calls.clear()
+    with block.norm1.register_forward_hook(lambda *_: calls.append("norm1")):
+        hooked = evaluate()
+    assert calls == ["norm1"]
+    torch.testing.assert_close(hooked, reference)

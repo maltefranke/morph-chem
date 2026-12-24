@@ -9,6 +9,7 @@ from contextlib import ExitStack
 import torch
 import torch.distributed as dist
 
+from morph.performance import with_performance
 from morph.utils.metrics import (
     build_marginal_plots,
     calc_atom_stabilities,
@@ -57,6 +58,7 @@ class ValidationMixin:
             self.metrics.reset()
         self._validation_rdkit_mols = []
 
+    @with_performance
     def validation_step(self, batch, batch_idx):
         context = self._validation_context(batch)
         batched_mols = self.sample(batch, batch_idx, return_traj=False)

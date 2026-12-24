@@ -6,6 +6,7 @@ Mixin split out of :class:`morph.model.lightning.base.LightningModuleRates`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,17 +17,67 @@ from morph.dataset.core.atomic_data import (
     iter_geometry,
 )
 from morph.dataset.core.representation import neutral_charge_index
-from morph.flow_matching.integration import IntegrationPredictions
+from morph.flow_matching.integration import IntegrationPredictions, RateIntegrator
 from morph.flow_matching.sampling_step import SamplingStepTrace
+from morph.model.backbones.dit import DiTBackboneWithHeads, DiTEmbedding
+from morph.model.layers.heads import (
+    GMMInsertionHead,
+    MultiHeadModule,
+    UnimodalInsertionHead,
+)
+from morph.performance import active_preset, with_performance
 from morph.utils import rdkit_utils as morphRD
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+def _can_prune_insertions(head):
+    return (
+        type(head) in (UnimodalInsertionHead, GMMInsertionHead)
+        and "forward" not in head.__dict__
+    )
+
+
+def _can_reuse_embeddings(model):
+    return (
+        type(model.embedding_backbone) is DiTEmbedding
+        and "embed_inputs" not in model.__dict__
+        and "forward" not in model.__dict__
+        and "forward" not in model.embedding_backbone.__dict__
+    )
+
+
 def _sample_logits(logits: torch.Tensor) -> torch.Tensor:
     """Sample categorical logits in fp32 without a distribution wrapper."""
     return torch.multinomial(torch.softmax(logits.float(), dim=-1), 1).squeeze(1)
+
+
+def _accepted_types(classifier, features, noise, directed, accepted):
+    logits = classifier(features[accepted])
+    if noise is None:
+        # Independent categorical samples are needed only for accepted edits.
+        return _sample_logits(logits)
+    probs = torch.softmax(logits.float(), dim=-1)
+    return (probs / noise[directed[accepted]]).argmax(dim=-1)
+
+
+def _sample_edge_subset(
+    decoder, h, inputs, noise, endpoints, subset, directed, *, classifier=None
+):
+    logits, types = decoder(h, *inputs, endpoints, subset)
+    if classifier is not None:
+        # With independent adapters, the decoder returns the shared features.
+        return logits.sigmoid(), partial(
+            _accepted_types, classifier, types, noise, directed
+        )
+    probs = torch.softmax(types.float(), dim=-1)
+    return logits.sigmoid(), (probs / noise[directed]).argmax(dim=-1)
+
+
+def _insertion_subset(head, h, x, indices):
+    # Both built-in heads operate independently on each original spawn node.
+    return head(h[indices], x[indices], (indices, indices))
 
 
 @dataclass
@@ -90,6 +141,7 @@ class SamplingMixin:
         """
         return x1_pred, do_sub_a_probs, do_sub_e_probs, do_del_probs, num_ins_pred
 
+    @with_performance
     def predict_step(self, batch, batch_idx):
         return_traj = bool(getattr(self, "predict_return_traj", False))
 
@@ -101,8 +153,16 @@ class SamplingMixin:
         if not return_traj:
             # Transfer once per batch, then retain the established list-of-
             # frames interface with one final frame per attempted molecule.
-            final_mols = gen_mols.to_inplace("cpu", non_blocking=False).to_data_list()
-            gen_mols = [[mol] for mol in final_mols]
+            cpu_batch = gen_mols.to_inplace("cpu", non_blocking=False)
+            validator = getattr(self, "_batch_validator", None)
+            if validator is not None:
+                pending = validator.submit(cpu_batch)
+                if pending is not None:
+                    return {
+                        "all_mols": [[mol] for mol in cpu_batch.to_data_list()],
+                        "_pending_validity": pending,
+                    }
+            gen_mols = [[mol] for mol in cpu_batch.to_data_list()]
 
         # In non-topology modes, runtime edges labeled <NO_BOND> are not chemical
         # bonds. Skip the validity pipeline and return the raw samples.
@@ -123,18 +183,10 @@ class SamplingMixin:
             )
             for i in gen_mols
         ]
-        mol_is_valid = []
-        for mol in last_mols_rdkit:
-            if mol is None:
-                mol_is_valid.append(False)
-                continue
-            try:
-                mol_is_valid.append(
-                    morphRD.mol_is_valid(mol, allow_charged=self.allow_charged)
-                )
-            except Exception as e:
-                print(f"Error checking validity of molecule: {e}")
-                mol_is_valid.append(False)
+        mol_is_valid = [
+            morphRD.prediction_is_valid(mol, self.allow_charged)
+            for mol in last_mols_rdkit
+        ]
 
         valid_mols = [
             i for i, valid in zip(gen_mols, mol_is_valid, strict=True) if valid
@@ -166,23 +218,55 @@ class SamplingMixin:
             mol_t=mol_t, predictions=predictions, **kwargs
         )
 
-    def _decode_predictions(self, mol_t, preds, *, requires_topology, force_charge_idx):
+    def _decode_predictions(
+        self,
+        mol_t,
+        preds,
+        *,
+        requires_topology,
+        force_charge_idx,
+        edge_decoder=None,
+        insertion_decoder=None,
+        edge_classifier=None,
+        compact_edits=False,
+    ):
         """Sample clean endpoint tokens, then apply representation and task masks."""
         # Extract predictions
         x1_pred = preds["pos_head"]  # (N_total, D)
 
         a_pred = _sample_logits(preds["atom_type_head"])
-        c_pred = _sample_logits(preds["charge_head"])
+        c_pred = (
+            _sample_logits(preds["charge_head"]) if "charge_head" in preds else mol_t.c
+        )
 
-        # NOTE: predictions are for full adj matrix.
-        # NOTE: Will take triu and resymmetrize in integration step
-        e_pred = _sample_logits(preds["edge_type_head"])
+        if edge_decoder is None:
+            e_pred = _sample_logits(preds["edge_type_head"])
+            do_sub_e_probs = torch.sigmoid(preds["do_sub_e_head"].view(-1))
+        else:
+            # The seed-compatible path reserves the full directed draw.
+            # Lean sampling draws categorical noise after acceptance.
+            noise = None
+            if not compact_edits or edge_classifier is None:
+                noise = torch.empty(
+                    (mol_t.e.numel(), len(self.vocab.edge_tokens)),
+                    device=mol_t.e.device,
+                    dtype=torch.float32,
+                ).exponential_()
+            edge_decoder = partial(
+                _sample_edge_subset,
+                edge_decoder,
+                preds["h_latent"],
+                preds["edge_inputs"],
+                noise,
+                classifier=edge_classifier,
+            )
+            e_pred = mol_t.e
+            do_sub_e_probs = mol_t.e.new_empty(0, dtype=torch.float32)
 
         insertion_pred = preds["insertion_head"]
 
         # Extract scalar decision logits; integration consumes probabilities.
         do_sub_a_probs = torch.sigmoid(preds["do_sub_a_head"].view(-1))
-        do_sub_e_probs = torch.sigmoid(preds["do_sub_e_head"].view(-1))
         do_del_probs = torch.sigmoid(preds["do_del_head"].view(-1))
 
         # Channels absent from the representation retain their inert tokens.
@@ -190,7 +274,7 @@ class SamplingMixin:
             e_pred.fill_(0)  # all <NO_BOND>
             do_sub_e_probs.zero_()  # never substitute an edge
         if force_charge_idx is not None:
-            c_pred.fill_(force_charge_idx)
+            c_pred = torch.full_like(a_pred, force_charge_idx)
         else:
             c_pred = self._apply_inference_charge_mask(mol_t, c_pred)
 
@@ -235,8 +319,17 @@ class SamplingMixin:
             num_ins_pred=num_ins_pred,
             insertion_preds=insertion_pred,
             h_latent=h_latent,
+            edge_decoder=edge_decoder,
+            edge_layout=preds.get("edge_layout"),
+            compact_edits=compact_edits,
+            insertion_decoder=(
+                partial(insertion_decoder, h_latent, mol_t.x)
+                if insertion_decoder is not None
+                else None
+            ),
         )
 
+    @with_performance
     def sample(
         self,
         batch,
@@ -245,6 +338,8 @@ class SamplingMixin:
         t_start: float = 0.0,
         sampling_step_callback: Callable[[SamplingStepTrace], None] | None = None,
         position_update: Callable | None = None,
+        insertion_position_update: Callable | None = None,
+        num_integration_steps: int | None = None,
     ):
         """Inference step for flow matching.
 
@@ -259,6 +354,11 @@ class SamplingMixin:
                 ``SamplingStepTrace`` after each integration step. It is only
                 called when supplied, so normal inference has no trace overhead.
             position_update: Optional coordinate update forwarded to the integrator.
+            insertion_position_update: Optional clean insertion-position update
+                forwarded to the integrator, before renoising and bond prediction.
+            num_integration_steps: Optional step-count override for this call,
+                before selecting the ``t_start`` suffix. Defaults to the
+                integrator's configured count without modifying it.
 
         Returns:
             If ``return_traj`` is False: a ``ChemBatch`` with the final state.
@@ -292,8 +392,15 @@ class SamplingMixin:
             ),
         )
 
-        t0, step_sizes = _sampling_interval(self.integrator.get_time_steps(), t_start)
+        step_sizes = (
+            self.integrator.get_time_steps()
+            if num_integration_steps is None
+            else self.integrator.get_time_steps(num_integration_steps)
+        )
+        t0, step_sizes = _sampling_interval(step_sizes, t_start)
         t = torch.full((batch_size,), t0, device=self.device)
+        prepare = getattr(self.integrator, "prepare_step_masses", None)
+        masses = prepare(t0, step_sizes, t) if prepare is not None else None
 
         # Trajectory storage (only used when return_traj=True).
         # Frames live on CPU to avoid linear GPU growth over the integration loop.
@@ -323,24 +430,98 @@ class SamplingMixin:
             integration_extensions["return_step_trace"] = True
         if position_update is not None:
             integration_extensions["position_update"] = position_update
+        if insertion_position_update is not None:
+            integration_extensions["insertion_position_update"] = (
+                insertion_position_update
+            )
+
+        edge_decoder = None
+        insertion_decoder = None
+        edge_classifier = None
+        if (
+            active_preset() == "generation"
+            and requires_topology
+            and not integration_extensions
+            and not torch.is_grad_enabled()
+            and type(model) is DiTBackboneWithHeads
+            and not model.training
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not any(
+                layer._forward_hooks or layer._forward_pre_hooks
+                for layer in model.modules()
+            )
+            and type(self.integrator) is RateIntegrator
+            and type(self)._apply_inference_edit_masks
+            is SamplingMixin._apply_inference_edit_masks
+        ):
+            edge_decoder = model.decode_edge_subset
+            if compiled_model:
+                edge_decoder = torch.compile(edge_decoder, dynamic=True)
+            cond_kwargs["defer_edges"] = True
+            if _can_prune_insertions(model.insertion_head):
+                insertion_decoder = partial(_insertion_subset, model.insertion_head)
+                if (
+                    type(model.heads) is MultiHeadModule
+                    and model.heads.independent_adapters
+                ):
+                    edge_decoder = partial(edge_decoder, defer_types=True)
+                    edge_classifier = partial(model.heads.project_one, "edge_type_head")
+                cond_kwargs["prune_generation"] = True
+
+        compact_edits = (
+            edge_classifier is not None
+            and _can_reuse_embeddings(model)
+            and not return_traj
+            and type(self)._apply_inference_charge_mask
+            is SamplingMixin._apply_inference_charge_mask
+        )
+        if compact_edits:
+            # Base DiT never consumes existing-atom charges. They are replaced
+            # on every step. Insertion charges still condition new bonds.
+            cond_kwargs["lean_generation"] = True
+            cond_kwargs["token_tables"] = model.generation_tables()
 
         # Integration loop: integrate from t=0 to t=1
         for step_index, step_size in enumerate(step_sizes):
             is_final = step_index == len(step_sizes) - 1
-            state_before = mol_t
+            # Integration shares context objects with the next state. Its
+            # recentering would otherwise translate the previous pocket before
+            # the callback can record the state that produced these predictions.
+            state_before = (
+                mol_t.clone()
+                if sampling_step_callback is not None and mol_t.contexts
+                else mol_t
+            )
+            if masses is not None:
+                integration_extensions["step_masses"] = masses[step_index]
 
             # Resolve the dynamic graph size before entering Dynamo, as on the
             # training path. Reading its CUDA scalar inside the model breaks
             # compilation after topology changes invalidate the cached size.
             if compiled_model:
                 cond_kwargs["max_seqlen"] = mol_t.max_seqlen
-            preds = model(mol_t, t.view(-1, 1), **cond_kwargs)
+            # Only the fixed scalar schedule guarantees one clock for the
+            # entire batch. The stride-zero view makes that explicit to DiT.
+            model_time = (
+                t[:1].expand_as(t) if cond_kwargs.get("prune_generation") else t
+            )
+            preds = model(mol_t, model_time.view(-1, 1), **cond_kwargs)
+
+            if compact_edits and is_final and requires_charges:
+                preds["charge_head"] = model.heads.project_one(
+                    "charge_head", preds["h_latent"]
+                )
 
             predictions = self._decode_predictions(
                 mol_t,
                 preds,
                 requires_topology=requires_topology,
                 force_charge_idx=force_charge_idx,
+                edge_decoder=edge_decoder,
+                insertion_decoder=insertion_decoder,
+                edge_classifier=edge_classifier,
+                compact_edits=compact_edits,
             )
 
             # Integrate one step (edge prediction happens inside if head is provided)

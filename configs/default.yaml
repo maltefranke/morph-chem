@@ -14,6 +14,8 @@ defaults:
 #   molecule           — full chemistry (current behavior)
 representation: molecule
 seed: 42
+# null inherits the Python scope or MORPH_PERFORMANCE.
+performance: null
 
 # Run directory: <root>/<dataset>/<cfg_method>/<date>/<wandb_id>. Root is
 # MORPH_RUN_ROOT (scratch, set in .env) so every run's outputs/checkpoints/wandb

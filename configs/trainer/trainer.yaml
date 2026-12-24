@@ -1,6 +1,7 @@
 ## Put your trainer args here
 trainer:
-  deterministic: warn
+  # Lightning's warn mode also disables packed training attention and batched Muon.
+  deterministic: ${if:${eq:${morph.performance:${trainer.do_train}},training},false,warn}
   devices: auto
   accelerator: auto
   #precision: 32

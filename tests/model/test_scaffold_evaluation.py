@@ -24,11 +24,14 @@ from morph.dataset.conditional.scaffold.panel import (
     scaffold_smiles,
     write_panel,
 )
+from morph.dataset.conditional.scaffold.wrappers import evaluation_pair
 from morph.dataset.core.atomic_data import ChemAtomicData, chembatch_from_graphs
 from morph.dataset.core.conversion import mol_to_data
 from morph.dataset.core.flow_matching_wrapper import eval_collate_fn
 from morph.dataset.core.vocab import Vocab
 from morph.dataset.unconditional.qm9 import FlowMatchingQM9Dataset, RevisedQM9
+from morph.model.finetune.base import DistanceAttnBias, LightweightContextEncoder
+from morph.model.finetune.scaffold import ScaffoldConditionalDiTBackboneWithHeads
 from morph.model.finetune.scaffold.scaffold import LightningModuleRatesScaffoldFinetune
 from morph.model.lightning._validation import ValidationMixin
 from morph.utils.metrics.scaffold import scaffold_row, summarize_scaffold_rows
@@ -96,6 +99,45 @@ def _panel(tmp_path, n=4, seed=42, repeats=8):
         samples_per_scaffold=repeats,
     )
     return dataset, cache, panel, wrapped
+
+
+@torch.no_grad()
+def test_scaffold_context_accepts_original_bias_and_independent_lengths(tmp_path):
+    _, _, _, panel = _panel(tmp_path, repeats=1)
+    encoder = LightweightContextEncoder(
+        num_atom_types=len(VOCAB.atom_tokens),
+        num_charges=len(VOCAB.charge_tokens),
+        num_edge_types=len(VOCAB.edge_tokens),
+        use_pair_bias=True,
+        num_attn_layers=1,
+    )
+    # The released GEOM scaffold checkpoint has no atom-pair table here.
+    assert "pair_bias.atom_pair_embedding.weight" not in encoder.state_dict()
+    context = SimpleNamespace(xattn_encoder=encoder, dist_bias=DistanceAttnBias())
+
+    def attend(tokens, mask, bias):
+        scores = bias.transpose(1, 2).masked_fill(~mask[:, None], -torch.inf)
+        return scores.softmax(-1) @ tokens
+
+    # The initial square attention becomes rectangular after insertion.
+    compiled = torch.compile(attend, dynamic=True, backend="eager", fullgraph=True)
+    initial, grown = [], []
+    for i in range(2):
+        source, target = panel[i]
+        decorated, _ = evaluation_pair(target, target)
+        decorated.keep_mask.zero_()
+        decorated.keep_mask[panel.entries[i]["atom_indices"]] = 1
+        initial.append(source)
+        grown.append(decorated)
+    for graphs in (initial, grown):
+        batch = chembatch_from_graphs(graphs)
+        inputs = ScaffoldConditionalDiTBackboneWithHeads._encode_scaffold_cross_attn(
+            context, batch
+        )
+        assert inputs[1].sum() == batch.keep_mask.sum()
+        assert (inputs[2].size(1) == inputs[2].size(2)) == (graphs is initial)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            torch.testing.assert_close(compiled(*inputs), attend(*inputs))
 
 
 def test_qm9_panel_is_reused_after_downloading_to_another_directory(

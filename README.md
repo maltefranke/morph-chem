@@ -100,6 +100,9 @@ The bundles live alongside the corresponding model files on Hugging Face:
 | ChEMBL3D, explicit H | [Training bundle](https://huggingface.co/maltefranke/morph/resolve/main/chembl3d/explicit_h/training_bundle.tar.gz) |
 | ChEMBL3D, implicit H | [Training bundle](https://huggingface.co/maltefranke/morph/resolve/main/chembl3d/implicit_h/training_bundle.tar.gz) |
 
+The CrossDocked pocket-conditioned bundle used by the pocket experiments is not
+published yet. Point `--bundle` (or `rl.bundle`) at your own bundle directory.
+
 For example, download and unpack the GEOM training bundle:
 
 ```bash
@@ -150,7 +153,11 @@ set `MORPH_SCRATCH` before running setup. Training uses W&B by default; add
 `logging.enabled=false` for a local run without W&B logging.
 
 For CrossDocked, use `bash setup_env.sh --extra crossdocked`. This also installs
-the optional docking tools on Linux x86_64; see the
+the optional docking tools on Linux x86_64 and builds `.venv-scoring`, a second
+Python 3.11 environment for pose scoring: AutoDock Vina publishes no CPython 3.13
+wheel, so Vina, Meeko and receptor preparation cannot share the main environment.
+It runs this repository's scoring code and is selected with `rl.reward.python` or
+a scoring CLI's `--python`. See the
 [docking setup](https://github.com/maltefranke/morph-chem/blob/main/docs/evaluation.md#crossdocked-docking-requirements-and-reproduction-limits).
 
 `scripts/preprocess.py` downloads missing source files into `data/<dataset>/raw/`,
@@ -185,6 +192,25 @@ MORPH_COMPILE=0 python run.py logging.enabled=false \
   data.datamodule.num_workers.train=0 data.datamodule.batch_size.train=2 \
   data.datamodule.batch_size.val=2 data.datamodule.batch_size.test=2
 ```
+
+Choose a performance mode per model or per run. Both training examples
+use the GPU.
+
+```bash
+python run.py performance=fast trainer=cuda \
+  trainer.trainer.devices=1 trainer.trainer.strategy=auto
+python run.py performance=reference trainer=cuda \
+  trainer.trainer.devices=1 trainer.trainer.strategy=auto
+```
+
+A standard installation supports `load_pretrained(..., performance="fast")`
+and `morph generate --performance fast`. Set `MORPH_PERFORMANCE=fast` to
+use the same mode for training, generation and TFPO. Leaving it unset
+preserves the existing defaults. `reference` uses eager PyTorch.
+
+The [performance guide](https://github.com/maltefranke/morph-chem/blob/main/docs/performance.md#performance-presets)
+covers precision, deterministic training, custom layers and optional native
+operators. All modes use the same checkpoint format.
 
 ## Scaffold decoration
 
@@ -264,6 +290,8 @@ coordinate conventions, conditioning ports, and the loss-to-head mapping.
 - [Inference and model bundles](https://github.com/maltefranke/morph-chem/blob/main/docs/inference.md)
 - [Reproducing released models and training runs](https://github.com/maltefranke/morph-chem/blob/main/docs/reproducibility.md)
 - [Runtime, compilation, and performance](https://github.com/maltefranke/morph-chem/blob/main/docs/performance.md)
+- [Reinforcement learning: QM9 and pocket-conditioned tasks](https://github.com/maltefranke/morph-chem/blob/main/src/morph/rl/README.md)
+- [Pocket scoring and reference-ligand validation](https://github.com/maltefranke/morph-chem/blob/main/src/morph/scoring/README.md)
 - [Running on a Slurm cluster](https://github.com/maltefranke/morph-chem/blob/main/docs/slurm.md)
 - [Development and regression checks](https://github.com/maltefranke/morph-chem/blob/main/docs/development.md)
 - [Release metadata](https://github.com/maltefranke/morph-chem/blob/main/docs/release.md)

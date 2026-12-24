@@ -1,0 +1,29 @@
+# @package _global_
+defaults:
+  - tfpo
+  - _self_
+
+# Shared pocket-conditioned rollout settings. Select tfpo_pocket_vina for the
+# benchmark reward, or choose an explicit diagnostic reward for a plumbing check.
+data:
+  datamodule:
+    batch_size:
+      test: 32
+
+rl:
+  bundle: ???  # Path to the trained pocket bundle.
+  pocket:
+    npz: ${rl.bundle}/example_pocket.npz
+  n_updates: 250
+  lr: 3e-6
+  max_atoms: 80
+  tfpo:
+    sigma_explore: 0.01
+    sigma_ins: 0.01
+    group_size: 32
+    kl_coef: 0.0
+    update_passes: 1
+  # No implicit QM9 objective: rl.reward.name is required by the base recipe.
+  wandb:
+    enabled: false
+    project: morph-tfpo-pocket

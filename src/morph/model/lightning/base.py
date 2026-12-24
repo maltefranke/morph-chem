@@ -12,6 +12,7 @@ from morph.model.lightning._sampling import SamplingMixin
 from morph.model.lightning._setup import SetupMixin
 from morph.model.lightning._training import TrainingMixin
 from morph.model.lightning._validation import ValidationMixin
+from morph.performance import current_scope, with_performance
 from morph.utils.edge_alignment import EDGE_ALIGNER
 from morph.utils.loss_accumulation import (
     InverseSquaredTimeLossWeighting,
@@ -44,6 +45,7 @@ class LightningModuleRates(
     See ``src/morph/model/README.md`` for tensor and loss contracts.
     """
 
+    @with_performance
     def training_step(self, batch, batch_idx):
         """Dispatch explicitly to automatic or manual optimizer stepping."""
         if self.automatic_optimization:
@@ -91,6 +93,7 @@ class LightningModuleRates(
     ):
         super().__init__()
 
+        self._performance = current_scope()
         self.model = hydra.utils.instantiate(model)
 
         # vocab and distributions

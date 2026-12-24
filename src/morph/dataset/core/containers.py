@@ -19,7 +19,13 @@ import torch
 from rdkit import Chem
 from torch_geometric.utils import to_dense_adj
 
-from morph.utils.rdkit_utils import BOND_IDX_MAP, IDX_BOND_MAP, tensors_to_rdkit_mol
+from morph.performance import active_preset
+from morph.utils.rdkit_utils import (
+    BOND_IDX_MAP,
+    IDX_BOND_MAP,
+    decode_token_graph,
+    tensors_to_rdkit_mol,
+)
 from morph.utils.vocab_utils import index_to_token
 
 if TYPE_CHECKING:
@@ -280,8 +286,29 @@ class ChemAtomicData:
 
     def get_edge_types_triu(self, no_bond_idx: int = 0):
         """Return upper-triangular edge types and their ``[2, E]`` indices."""
+        edge_index_triu = torch.triu_indices(
+            self.num_nodes, self.num_nodes, offset=1, device=self.device
+        )
+        edges = self.edge_index
+        labels = self.edge_types
+        if (
+            no_bond_idx == 0
+            and labels is not None
+            and labels.ndim == 1
+            and labels.device.type == "cpu"
+            and edges is not None
+            and edges.device.type == "cpu"
+        ):
+            low, high = torch.aminmax(edges) if edges.numel() else (0, -1)
+            if low >= 0 and high < self.num_nodes:
+                # A single molecule needs no graph batching. Accumulate repeated
+                # directed entries just as the general adjacency builder does.
+                dense = labels.new_zeros((self.num_nodes, self.num_nodes))
+                dense.index_put_(edges.unbind(), labels, accumulate=True)
+                return dense[edge_index_triu[0], edge_index_triu[1]], edge_index_triu
+
         dense = to_dense_adj(
-            self.edge_index, edge_attr=self.edge_types, max_num_nodes=self.num_nodes
+            edges, edge_attr=labels, max_num_nodes=self.num_nodes
         ).squeeze()
         if no_bond_idx != 0:
             present = (
@@ -290,9 +317,6 @@ class ChemAtomicData:
                 .bool()
             )
             dense = dense.masked_fill(~present, no_bond_idx)
-        edge_index_triu = torch.triu_indices(
-            self.num_nodes, self.num_nodes, offset=1, device=self.device
-        )
         return dense[edge_index_triu[0], edge_index_triu[1]], edge_index_triu
 
     def to_rdkit_mol(
@@ -321,6 +345,38 @@ class ChemAtomicData:
         atom_indices = self.atom_types.detach().cpu().numpy()
         positions = self.positions.detach().cpu().numpy()
         charge_indices = self.charge_types.detach().cpu().numpy()
+        if (
+            self.num_nodes > 1
+            and self.num_nodes <= 256
+            and active_preset() == "generation"
+            and edge_tokens[0] == "<NO_BOND>"
+            and self.edge_types is not None
+            and self.edge_types.ndim == 1
+            and self.edge_types.device.type == "cpu"
+            and self.edge_types.dtype == torch.long
+            and self.edge_index is not None
+            and self.edge_index.device.type == "cpu"
+        ):
+            args = decode_token_graph(
+                positions,
+                atom_indices,
+                charge_indices,
+                self.edge_index.numpy(),
+                self.edge_types.numpy(),
+                atom_tokens,
+                edge_tokens,
+                charge_tokens,
+            )
+            return tensors_to_rdkit_mol(
+                *args,
+                sanitize=sanitize,
+                implicit_hydrogens=(
+                    "H" not in atom_tokens
+                    if implicit_hydrogens is None
+                    else implicit_hydrogens
+                ),
+            )
+
         atom_names = [index_to_token(atom_tokens, int(index)) for index in atom_indices]
         charges = [
             int(index_to_token(charge_tokens, int(index))) for index in charge_indices

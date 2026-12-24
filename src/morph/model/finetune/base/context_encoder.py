@@ -135,6 +135,9 @@ class LightweightContextEncoder(nn.Module):
                 edge_nf=edge_embed_dim,
                 num_heads=nhead,
                 hidden_dim=pair_bias_hidden_dim,
+                # The saved scaffold encoder biases attention with distances
+                # and bonds only. Atom-pair tables live in the ligand backbone.
+                num_atom_types=None,
             )
             self.biased_blocks = nn.ModuleList(
                 BiasedSelfAttentionBlock(ctx_dim, nhead, mlp_ratio, dropout)

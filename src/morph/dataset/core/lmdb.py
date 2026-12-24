@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import lmdb
+import torch
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 from tqdm import tqdm
@@ -35,9 +36,37 @@ def _int_key(index: int) -> bytes:
     return index.to_bytes(8, "big")
 
 
+class _ArrayTensor:
+    """Encode logical values so existing readers can unpickle the tensor directly."""
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+    def __reduce__(self):
+        # Avoid running torch.load once per storage in every training worker.
+        # The pickle refers to torch.from_numpy, never to this helper class.
+        return torch.from_numpy, (self.tensor.numpy(),)
+
+
+def record_to_bytes(record: dict) -> bytes:
+    """Keep all record fields and unpickle supported tensors without torch.load."""
+    fields = record.copy()
+    for key, value in fields.items():
+        if (
+            type(value) is torch.Tensor
+            and value.device.type == "cpu"
+            and value.layout == torch.strided
+            and not value.requires_grad
+            and not value.is_neg()
+            and value.dtype in (torch.int64, torch.int32, torch.float32, torch.float64)
+        ):
+            fields[key] = _ArrayTensor(value)
+    return pickle.dumps(fields, protocol=4)
+
+
 def mol_to_bytes(data: Data) -> bytes:
-    """Store raw fields without PyG object or collated tensor-storage overhead."""
-    return pickle.dumps({key: getattr(data, key) for key in RECORD_FIELDS}, protocol=4)
+    """Write a molecular record using the shared tensor representation."""
+    return record_to_bytes({key: getattr(data, key) for key in RECORD_FIELDS})
 
 
 def mol_from_bytes(raw: bytes) -> Data:
@@ -286,11 +315,15 @@ class MolecularLMDBDataset(Dataset):
         """Return the number of records in this split."""
         return self._length
 
-    def __getitem__(self, index):
-        """Decode a raw molecular record."""
+    def _read_fields(self, index):
+        """Fetch an independent record without constructing a PyG graph."""
         if index < 0 or index >= self._length:
             raise IndexError(index)
-        return mol_from_bytes(bytes(self._ensure_txn().get(_int_key(index))))
+        return pickle.loads(self._ensure_txn().get(_int_key(index)))
+
+    def __getitem__(self, index):
+        """Decode a raw molecular record."""
+        return Data(**self._read_fields(index))
 
     def get(self, index):
         """Read raw fields for preprocessing, without tokenized decoding."""

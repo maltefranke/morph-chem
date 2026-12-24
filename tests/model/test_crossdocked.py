@@ -18,8 +18,14 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from torch.utils.data import DataLoader
 
-from morph.dataset.conditional.pocket import CrossDockedPocketDataset, build, processing
+from morph.dataset.conditional.pocket import (
+    CrossDockedPocketDataset,
+    build,
+    crossdocked,
+    processing,
+)
 from morph.dataset.core.vocab import Vocab
+from scripts.compact_lmdb import compact_cache
 
 
 def _pretrained_assets(path, atoms=("O", "C", "N"), charges=("1", "0", "-1")):
@@ -423,6 +429,52 @@ def test_checkpoint_filter_preserves_pair_and_source_indices(tmp_path, sources):
     finally:
         raw.close()
         filtered.close()
+
+
+def test_compact_crossdocked_copy_keeps_paired_records(cache, tmp_path, monkeypatch):
+    destination = tmp_path / "compact"
+    compact_cache(cache, destination)
+    for sidecar in (cache / "processed").iterdir():
+        if sidecar.is_file() and sidecar.suffix in (".txt", ".json"):
+            assert (
+                destination / "processed" / sidecar.name
+            ).read_bytes() == sidecar.read_bytes()
+    original = _tokenized(cache, max_pocket_atoms=3)
+    compact = _tokenized(destination, max_pocket_atoms=3)
+    try:
+        assert len(original) == len(compact) > 0
+        assert original.get_all_ligand_fns() == compact.get_all_ligand_fns()
+        assert original.get_all_smiles() == compact.get_all_smiles()
+        for i in range(len(original)):
+            with monkeypatch.context() as m:
+                m.setattr(crossdocked, "cpu_enabled", lambda: False)
+                ligand, pocket = original[i], original.get_pocket(i)
+            for a, b, keys in [
+                (ligand, compact[i], ("x", "a", "c", "e", "edge_index")),
+                (
+                    pocket,
+                    compact.get_pocket(i),
+                    ("x", "a", "c", "backbone", "residue_index"),
+                ),
+            ]:
+                for key in keys:
+                    torch.testing.assert_close(
+                        getattr(a, key), getattr(b, key), atol=0, rtol=0
+                    )
+    finally:
+        original.close()
+        compact.close()
+
+
+def test_native_pocket_rows_keep_first_tie_in_source_order():
+    if not crossdocked.cpu_enabled():
+        pytest.skip("Requires native interpolation")
+    xyz = torch.tensor([[1.0, 0, 0], [-1.0, 0, 0], [0.0, 0, 0], [2.0, 0, 0]])
+    rows, labels = torch.ops.morph_native.pocket_rows(
+        xyz, ["N", "O", "C", "unknown"], ["C", "O", "N"], 2
+    )
+    assert rows.tolist() == [0, 2]
+    assert labels.tolist() == [2, 0]
 
 
 def test_roundtrip_token_mapping_shared_frame_and_defensive_copies(cache, sources):

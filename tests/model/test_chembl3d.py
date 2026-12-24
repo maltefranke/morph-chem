@@ -4,6 +4,7 @@ import hashlib
 import io
 import pickle
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from torch_geometric.data import Data, InMemoryDataset
 from morph.dataset.core.lmdb import (
     mol_from_bytes,
     mol_to_bytes,
+    write_bytes_to_lmdb,
 )
 from morph.dataset.core.vocab import Vocab
 from morph.dataset.unconditional import chembl3d
@@ -141,6 +143,85 @@ def test_lmdb_roundtrip_uses_local_release_and_reuses_cache(
     (source / "train_h.pt").unlink()
     cached = ChEMBL3D(root, source_dir=source)
     assert len(cached) == count
+
+
+def test_compact_tensor_records_and_legacy_readers_are_interoperable():
+    record = convert_record(_loqi_record())
+    record.pos = torch.randn(record.num_nodes, 6)[:, ::2]
+    fields = record.to_dict()
+    legacy = pickle.dumps(fields, protocol=4)
+    compact = mol_to_bytes(record)
+    assert len(compact) < len(legacy)
+    smiles = fields.pop("smiles")
+    raw = pickle.loads(compact)
+    assert raw.pop("smiles") == smiles
+    torch.testing.assert_close(raw, fields, rtol=0, atol=0)
+    for blob in (legacy, compact):
+        decoded = mol_from_bytes(blob)
+        values = decoded.to_dict()
+        assert values.pop("smiles") == smiles
+        torch.testing.assert_close(values, fields, rtol=0, atol=0)
+        decoded.pos.zero_()
+        torch.testing.assert_close(mol_from_bytes(blob).pos, record.pos)
+
+
+def test_compact_cache_copies_legacy_splits_in_order(tmp_path):
+    command = Path(__file__).parents[2] / "scripts/compact_lmdb.py"
+    compact_cache = runpy.run_path(str(command))["compact_cache"]
+
+    source, copied = tmp_path / "source", tmp_path / "copy"
+    processed = source / "processed"
+    data = convert_record(_loqi_record())
+    records = [dict(data.to_dict(), pos=data.pos + offset) for offset in (0, 1)]
+    blobs = [pickle.dumps(record, protocol=4) for record in records]
+    path = processed / "train_data.lmdb"
+    write_bytes_to_lmdb(blobs, str(path))
+    original = (path / "data.mdb").read_bytes()
+    (processed / "train_smiles.txt").write_text(data.smiles + "\n")
+    (processed / "preprocessing_summary.json").write_text(
+        '{"hydrogen_mode":"explicit"}'
+    )
+    compact_cache(source, copied)
+    assert (path / "data.mdb").read_bytes() == original
+    for name in ("train_smiles.txt", "preprocessing_summary.json"):
+        assert (copied / "processed" / name).read_bytes() == (
+            processed / name
+        ).read_bytes()
+    dataset = ChEMBL3D(copied)
+    try:
+        assert len(dataset) == 2
+        for i, blob in enumerate(dataset.iter_bytes()):
+            assert len(blob) < len(blobs[i])
+            torch.testing.assert_close(pickle.loads(blob)["pos"], records[i]["pos"])
+    finally:
+        dataset.close()
+    with pytest.raises(FileExistsError):
+        compact_cache(source, copied)
+    extended = pickle.dumps(dict(records[0], extra=True))
+    write_bytes_to_lmdb([extended], str(processed / "val_data.lmdb"))
+    with pytest.raises(ValueError, match="Unsupported record"):
+        compact_cache(source, tmp_path / "failed")
+    assert not (tmp_path / "failed").exists()
+
+
+def test_parallel_compaction_preserves_order_across_worker_chunks(tmp_path):
+    source = tmp_path / "raw"
+    dst = tmp_path / "compact"
+    data = convert_record(_loqi_record()).to_dict()
+    records = (pickle.dumps(dict(data, smiles=str(i)), protocol=4) for i in range(1027))
+    write_bytes_to_lmdb(records, str(source / "processed" / "train_data.lmdb"))
+    command = Path(__file__).parents[2] / "scripts/compact_lmdb.py"
+    subprocess.run(
+        [sys.executable, str(command), str(source), str(dst), "--workers", "2"],
+        check=True,
+    )
+    dataset = ChEMBL3D(dst)
+    try:
+        assert [pickle.loads(blob)["smiles"] for blob in dataset.iter_bytes()] == [
+            str(i) for i in range(1027)
+        ]
+    finally:
+        dataset.close()
 
 
 def test_serialization_does_not_include_collated_tensor_storage(tmp_path):
@@ -382,6 +463,35 @@ def test_decode_maps_sparse_and_reordered_bond_vocabularies(tmp_path, edge_token
     roundtrip = type(graph).from_rdkit(mol, vocab)
     assert mol_is_valid(roundtrip.to_rdkit(vocab))
     dataset.close()
+
+
+def test_default_decoder_and_custom_condition_reader_share_fields(tmp_path):
+    source = tmp_path / "source"
+    _save_split(source, [_loqi_record("C", stereo_edges=False)])
+    dataset = FlowMatchingChEMBL3DDataset(
+        tmp_path / "output",
+        source_dir=source,
+        vocab=Vocab(atom_tokens=["C", "H"], edge_tokens=["1"], charge_tokens=["0"]),
+        distributions=SimpleNamespace(coordinate_std=1.0),
+    )
+    raw = dataset.get(0)
+    assert isinstance(raw, Data)
+    decoded = dataset[0]
+    seen = []
+
+    def conditions(data, index):
+        assert isinstance(data, Data)
+        seen.append((index, data.num_nodes))
+        return {}
+
+    dataset._build_conditions = conditions
+    custom = dataset[0]
+    dataset.close()
+    assert seen == [(0, raw.num_nodes)]
+    for key in ("x", "a", "c", "e", "edge_index"):
+        torch.testing.assert_close(
+            getattr(decoded, key), getattr(custom, key), atol=0, rtol=0
+        )
 
 
 def test_decode_rejects_unseen_negative_charge_instead_of_neutralizing_it(tmp_path):

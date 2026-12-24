@@ -6,13 +6,101 @@ import pytest
 import torch
 from rdkit import Chem
 
+from morph.dataset.core import insertion_data
 from morph.dataset.core.atomic_data import (
     ChemAtomicData,
     ChemBatch,
     batch_from_flat,
     filter_nodes,
 )
+from morph.dataset.core.insertion_data import join_with_predicted_edges
 from morph.dataset.core.lightning_datamodule import LightningDataModule
+from morph.native import cpu_enabled
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_direct_insertion_merge_matches_stable_rebatch(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    # Include empty graphs, a graph without additions, and multiple inserts.
+    original = ChemBatch.from_data_list([_path_graph(n) for n in (3, 1, 4, 2)]).to(
+        device
+    )
+    ins_ids = torch.tensor([0, 0, 1, 3], device=device)
+    additions = batch_from_flat(
+        torch.randn(4, 3, device=device),
+        torch.arange(4, device=device),
+        torch.zeros(4, dtype=torch.long, device=device),
+        None,
+        None,
+        ins_ids,
+        num_graphs=4,
+        _already_sorted=True,
+    )
+    src, dst = torch.where(ins_ids[:, None] == original.batch[None, :])
+    kwargs = dict(
+        e_ins=src + dst,
+        spawn_node_idx=src,
+        target_node_idx=dst,
+        e_ins_to_ins=src.new_tensor([3]),
+        ins_to_ins_src_idx=src.new_tensor([0]),
+        ins_to_ins_dst_idx=src.new_tensor([1]),
+    )
+    expected = join_with_predicted_edges(original, additions, **kwargs)
+    actual = join_with_predicted_edges(original, additions, merge_sorted=True, **kwargs)
+    torch.testing.assert_close(actual.unpack(), expected.unpack(), rtol=0, atol=0)
+    torch.testing.assert_close(actual.num_edges_per_graph, expected.num_edges_per_graph)
+    torch.testing.assert_close(actual.num_nodes_per_graph, expected.num_nodes_per_graph)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_generation_edge_merge_preserves_stable_order(monkeypatch):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+
+    def no_fallback(*args, **kwargs):
+        pytest.fail("expected direct CUDA merge")
+
+    monkeypatch.setattr(insertion_data, "_merge_order", no_fallback)
+    # The old part is graph-contiguous. Mirrored new edges need reordering.
+    batch = torch.tensor([0, 0, 2, 3, 3, 0, 3, 2], device="cuda")
+    inverse = batch.argsort(stable=True).argsort()
+    for n in (0, 1, 512, 1025):
+        old = torch.tensor([[0, 1], [1, 0]], device="cuda").repeat(1, n)
+        new = torch.tensor([[6, 0, 2, 4, 5, 7], [4, 5, 7, 6, 0, 2]], device="cuda")
+        counts = torch.tensor([2 * n, 0, 0, 0], device="cuda")
+        labels = torch.arange(2 * n + new.shape[1], device="cuda")
+        idx = torch.cat((old, new), dim=1)
+        order = batch[idx[0]].argsort(stable=True)
+        got = insertion_data._merge_edges(
+            batch, inverse, counts, old, labels[: 2 * n], new, labels[2 * n :]
+        )
+        expected = (
+            inverse[idx[:, order]],
+            labels[order],
+            counts + counts.new_tensor([2, 0, 2, 2]),
+        )
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not cpu_enabled(), reason="C++ extension required")
+def test_collate_indices_native(monkeypatch):
+    samples = [_path_graph(n) for n in (1, 5, 3, 1, 9)]
+    monkeypatch.setenv("MORPH_PERFORMANCE", "off")
+    expected = ChemBatch.from_data_list(samples)
+    monkeypatch.setenv("MORPH_PERFORMANCE", "training")
+    actual = ChemBatch.from_data_list(samples)
+    for key in (
+        "edge_index",
+        "batch",
+        "num_nodes_per_graph",
+        "num_edges_per_graph",
+        "x",
+        "a",
+    ):
+        torch.testing.assert_close(getattr(actual, key), getattr(expected, key))
+    with pytest.raises(RuntimeError, match="outside graph"):
+        torch.ops.morph_native.collate_graph_indices([torch.tensor([[0, 1]])], [1])
 
 
 def _path_graph(num_nodes: int, offset: float = 0.0) -> ChemAtomicData:
@@ -158,6 +246,23 @@ def test_batch_clone_is_independent_and_has_no_atomistic_placeholders():
     assert not torch.equal(batch.positions, clone.positions)
     assert "atomic_numbers" not in batch
     assert "atomic_masses" not in batch
+
+
+def test_fast_bond_conversion_sums_duplicates_and_clips(monkeypatch):
+    graph = _path_graph(3)
+    graph.neighbor_list = torch.tensor([[0, 1], [1, 2], [0, 1], [4, 0]])
+    graph.edge_types = torch.tensor([1, 1, 1, 1])
+
+    def record(*args, **kwargs):
+        return args[3:5]
+
+    monkeypatch.setattr("morph.dataset.core.containers.tensors_to_rdkit_mol", record)
+
+    def run(flag):
+        monkeypatch.setenv("MORPH_PERFORMANCE", "generation" if flag == "1" else "off")
+        return graph.to_rdkit_mol(["C", "N", "O"], ["<NO_BOND>", "1", "2"], ["0"])
+
+    assert run("1") == run("0")
 
 
 def test_rdkit_conversion_forwards_sanitize(monkeypatch):
