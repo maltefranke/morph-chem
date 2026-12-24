@@ -1,6 +1,6 @@
 [project]
 name = "morph-chem"
-version = "0.1.0"
+version = "0.1.1"
 description = "Flow-matching molecular generation and scaffold decoration with a molecular DiT"
 readme = "README.md"
 license = "MIT"

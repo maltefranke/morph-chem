@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2606.07239">Paper on arXiv</a> ·
-  <a href="https://github.com/maltefranke/morph-chem/blob/main/pyproject.toml">Code version: 0.1.0</a>
+  <a href="https://github.com/maltefranke/morph-chem/blob/main/pyproject.toml">Code version: 0.1.1</a>
 </p>
 
 <p align="center">
