@@ -41,6 +41,7 @@ dev = ["pytest>=9.1.1", "ruff>=0.16.5"]
 
 [project.optional-dependencies]
 flash-attn = ["flash-attn>=2.8.3, <2.8.4"]
+native = ["ninja", "setuptools"]
 crossdocked = [
     "gdown>=5.2.0",
     "biopython>=1.85,<2",

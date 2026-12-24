@@ -27,7 +27,12 @@ from morph.dataset.conditional.pocket.processing import (
     parse_pocket,
     process_ligand_diffdec,
 )
-from morph.dataset.core.lmdb import RECORD_FIELDS, SPLITS, write_bytes_to_lmdb
+from morph.dataset.core.lmdb import (
+    RECORD_FIELDS,
+    SPLITS,
+    record_to_bytes,
+    write_bytes_to_lmdb,
+)
 
 UPSTREAM_REVISION = "f81996ace95ee45c2e1d23332252d38137b3a918"
 MANIFEST = "crossdocked_summary.json"
@@ -162,7 +167,7 @@ def _process_one(indexed_entry, *, tree: Path, options: dict):
     )
     # Serialize in the worker, avoiding one shared-memory allocation/descriptor
     # per tensor when a full release is streamed through a multiprocessing pool.
-    return pickle.dumps(record, protocol=4), "ok"
+    return record_to_bytes(record), "ok"
 
 
 def _worker_init():

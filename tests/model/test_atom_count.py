@@ -86,6 +86,8 @@ def test_count_uses_full_target_and_survives_augmentation_batching(
 
 @pytest.mark.parametrize("variant", ["mlp", "fourier"])
 def test_pretrained_outputs_and_complete_finetuning_gradients(tmp_path, variant):
+    # Compare the frozen and trainable kernels on a reproducible checkpoint and batch.
+    torch.manual_seed(42)
     cfg, data = _setup()
     baseline = build_model_module(cfg, data).eval()
     # A fresh DiT has zero AdaLN weights and ignores every graph condition.

@@ -4,6 +4,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from morph.model.layers import TRITON_AVAILABLE
+from morph.model.layers.symmetric_edges import _warn_only, can_reuse_rows
+from morph.performance import (
+    fast_training,
+)
+
 
 class Embedding(nn.Module):
     """
@@ -384,8 +390,349 @@ class RBFEmbedding(nn.Module):
         Returns:
             Tensor of shape [N, out_dim] containing RBF embeddings
         """
+        if fast_training() and self._can_fuse(distances):
+            enc = self.rbf_encoding
+            linear, norm = self.projection[0], self.projection[1]
+            return _FixedRBF.apply(
+                distances,
+                enc.rbf_centers,
+                enc.rbf_sigma,
+                linear.weight.bfloat16(),
+                linear.bias.bfloat16(),
+                norm.weight,
+                norm.bias,
+                norm.eps,
+            )
+
         # Get RBF encoding
         rbf_enc = self.rbf_encoding(distances)  # [N, num_rbf]
 
         # Apply projection
         return self.projection(rbf_enc)  # [N, out_dim]
+
+    def _can_fuse(self, d, *, generation=False):
+        enc = self.rbf_encoding
+        proj = self.projection
+        if not (
+            (
+                not self.training and not torch.is_grad_enabled()
+                if generation
+                else self.training and torch.is_grad_enabled()
+            )
+            and TRITON_AVAILABLE
+            and d.is_cuda
+            and not d.requires_grad
+            and d.dtype == torch.float32
+            and d.numel() > 0
+            and d.is_contiguous()
+            and (d.ndim == 1 or (d.ndim == 2 and d.shape[1] == 1))
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and (
+                not torch.are_deterministic_algorithms_enabled()
+                or (generation and _warn_only())
+            )
+            and type(enc) is RBFEncoding
+            and type(proj) is nn.Sequential
+            and len(proj) == 4
+            and type(proj[0]) is nn.Linear
+            and type(proj[1]) is nn.LayerNorm
+            and type(proj[2]) is nn.GELU
+            and proj[2].approximate == "none"
+            and type(proj[3]) is nn.Dropout
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_backward_pre_hooks
+            and not nn.modules.module._global_backward_hooks
+            and all(can_reuse_rows(layer) for layer in (enc, proj, *proj))
+        ):
+            return False
+        linear, norm = proj[0], proj[1]
+        return (
+            not enc.rbf_centers.requires_grad
+            and not enc.rbf_sigma.requires_grad
+            and norm.normalized_shape == (64,)
+            and all(
+                t is not None
+                and t.shape == shape
+                and t.device == d.device
+                and t.is_contiguous()
+                and t.dtype == torch.float32
+                for t, shape in (
+                    (enc.rbf_centers, (128,)),
+                    (enc.rbf_sigma, (128,)),
+                    (linear.weight, (64, 128)),
+                    (linear.bias, (64,)),
+                    (norm.weight, (64,)),
+                    (norm.bias, (64,)),
+                )
+            )
+        )
+
+
+# Keep the distances and the BF16 projection output for backward. Recreate
+# the 128 radial features from the checkpoint buffers instead of storing a
+# basis matrix and reading it again for the linear weight derivative.
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+    from torch.library import triton_op, wrap_triton
+
+    @triton.jit
+    def _basis(D, C, S, i, j, count):
+        r = tl.load(D + i, i < count, 0.0).to(tl.float32)
+        x = tl.load(C + j)
+        sigma = tl.abs(tl.load(S + j)) + 1e-5
+        gamma = 1.0 / (sigma * sigma)
+        d = r[:, None] - x[None, :]
+        return tl.exp(-gamma[None, :] * (d * d)).to(tl.bfloat16)
+
+    @triton.jit
+    def _activate(pre, Gamma, Beta, EPS: tl.constexpr):
+        j = tl.arange(0, 64)
+        x = pre.to(tl.float32)
+        c = x - (tl.sum(x, 1) / 64.0)[:, None]
+        inv = tl.rsqrt(tl.sum(c * c, 1) / 64.0 + EPS)
+        u = c * inv[:, None]
+        z = u * tl.load(Gamma + j)[None, :] + tl.load(Beta + j)[None, :]
+        cdf = 0.5 * (1.0 + tl.erf(z * 0.7071067811865476))
+        return cdf, z, u, inv
+
+    @triton.jit
+    def _project_basis(
+        D, C, S, W, B, Gamma, Beta, Pre, Y, count, EPS: tl.constexpr, M: tl.constexpr
+    ):
+        i = tl.program_id(0).to(tl.int64) * M + tl.arange(0, M)
+        j = tl.arange(0, 64)
+        k = tl.arange(0, 128)
+        basis = _basis(D, C, S, i, k, count)
+        b = tl.load(B + j).to(tl.float32)
+        w = tl.load(W + 128 * j[:, None] + k[None, :])
+        acc = tl.dot(basis, tl.trans(w))
+        pre = (acc + b[None, :]).to(tl.bfloat16)
+        pos = i[:, None] * 64 + j[None, :]
+        tl.store(Pre + pos, pre, (i < count)[:, None])
+        cdf, z, _, _ = _activate(pre, Gamma, Beta, EPS)
+        tl.store(Y + pos, cdf * z, (i < count)[:, None])
+
+    @triton.jit
+    def _pair_geometry(
+        D,
+        C,
+        S,
+        W,
+        B,
+        Gamma,
+        Beta,
+        Edges,
+        DistW,
+        DistB,
+        HeadW,
+        Y,
+        Bias,
+        count,
+        EPS: tl.constexpr,
+        M: tl.constexpr,
+    ):
+        # One extra row represents the shared diagonal. The masked distance
+        # load gives it radius zero and its edge contribution is zero.
+        i = tl.program_id(0).to(tl.int64) * M + tl.arange(0, M)
+        k = tl.arange(0, 128)
+        j = tl.arange(0, 64)
+        h = tl.arange(0, 32)
+        head = tl.arange(0, 16)
+        basis = _basis(D, C, S, i, k, count)
+        w = tl.load(W + j[:, None] * 128 + k[None, :])
+        # Compiled inference rounds the matmul before FP32 bias addition.
+        dot = tl.dot(basis, tl.trans(w)).to(tl.bfloat16)
+        pre = dot.to(tl.float32) + tl.load(B + j)[None, :]
+        cdf, z, _, _ = _activate(pre, Gamma, Beta, EPS)
+        y = cdf * z
+        tl.store(Y + i[:, None] * 64 + j[None, :], y, (i < count)[:, None])
+
+        # Reuse the decoder's FP32 embedding directly for attention.
+        proj = tl.load(DistW + h[:, None] * 64 + j[None, :])
+        dist = tl.dot(y.to(tl.bfloat16), tl.trans(proj)).to(tl.bfloat16)
+        extra = tl.load(Edges + i[:, None] * 32 + h[None, :], (i < count)[:, None], 0)
+        hidden = (
+            dist.to(tl.float32) + tl.load(DistB + h)[None, :] + extra.to(tl.float32)
+        )
+        t = 0.7978845608028654 * (hidden + 0.044715 * hidden * hidden * hidden)
+        act = hidden * (0.5 + 0.5 * tl.extra.cuda.libdevice.tanh(t))
+        down = tl.load(HeadW + head[:, None] * 32 + h[None, :])
+        bias = tl.dot(act.to(tl.bfloat16), tl.trans(down))
+        tl.store(Bias + i[:, None] * 16 + head[None, :], bias, (i <= count)[:, None])
+
+    @triton_op("morph::project_geometry", mutates_args={})
+    def _project_geometry(
+        d: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        edges: torch.Tensor,
+        dist_w: torch.Tensor,
+        dist_b: torch.Tensor,
+        head_w: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if edges.shape != (d.numel(), 32) or edges.device != d.device:
+            raise ValueError("Pair geometry requires one 32-channel edge per distance")
+        y = d.new_empty((d.numel(), 64))
+        bias = w.new_empty((d.numel() + 1, 16))
+        block = 64
+        wrap_triton(_pair_geometry)[(triton.cdiv(d.numel() + 1, block),)](
+            d,
+            c,
+            s,
+            w,
+            b,
+            gamma,
+            beta,
+            edges,
+            dist_w,
+            dist_b,
+            head_w,
+            y,
+            bias,
+            d.numel(),
+            eps,
+            block,
+            num_warps=4,
+        )
+        return y, bias
+
+    @triton.jit
+    def _basis_grad(
+        D,
+        C,
+        S,
+        Pre,
+        Gamma,
+        Beta,
+        DY,
+        DW,
+        DN,
+        count,
+        EPS: tl.constexpr,
+        M: tl.constexpr,
+        CHUNK: tl.constexpr,
+    ):
+        p = tl.program_id(0).to(tl.int64)
+        j = tl.arange(0, 64)
+        k = tl.arange(0, 128)
+        dw = tl.full((64, 128), 0.0, tl.float32)
+        db = tl.full((64,), 0.0, tl.float32)
+        dg = tl.full((64,), 0.0, tl.float32)
+        ds = tl.full((64,), 0.0, tl.float32)
+        for first in tl.range(0, CHUNK, M, num_stages=1):
+            i = p * CHUNK + first + tl.arange(0, M)
+            pos = i[:, None] * 64 + j[None, :]
+            valid = (i < count)[:, None]
+            x = tl.load(Pre + pos, valid, 0.0)
+            dy = tl.load(DY + pos, valid, 0.0).to(tl.float32)
+            cdf, z, u, inv = _activate(x, Gamma, Beta, EPS)
+            dz = dy * (cdf + z * 0.3989422804014327 * tl.exp(-0.5 * z * z))
+            dg += tl.sum(dz * u, 0)
+            ds += tl.sum(dz, 0)
+            du = dz * tl.load(Gamma + j)[None, :]
+            dx = (
+                du
+                - (tl.sum(du, 1) / 64.0)[:, None]
+                - u * (tl.sum(du * u, 1) / 64.0)[:, None]
+            )
+            dx = (dx * inv[:, None]).to(tl.bfloat16)
+            db += tl.sum(dx.to(tl.float32), 0)
+            basis = _basis(D, C, S, i, k, count)
+            dw = tl.dot(tl.trans(dx), basis, dw)
+        tl.store(DW + p * 8192 + j[:, None] * 128 + k[None, :], dw)
+        ptr = DN + p * 192 + j
+        tl.store(ptr, db)
+        tl.store(ptr + 64, dg)
+        tl.store(ptr + 128, ds)
+
+    @triton.jit
+    def _sum_partials(Partial, Out, groups, WIDTH: tl.constexpr):
+        # The group count is dynamic, including one for small graphs. Mask
+        # the last reduction tile even when compilation saw only full tiles.
+        j = tl.program_id(0) * 64 + tl.arange(0, 64)
+        total = tl.full((64,), 0.0, tl.float32)
+        for first in tl.range(0, groups, 32):
+            i = first + tl.arange(0, 32)
+            values = tl.load(
+                Partial + i[:, None] * WIDTH + j[None, :], (i < groups)[:, None], 0.0
+            )
+            total += tl.sum(values, 0)
+        tl.store(Out + j, total)
+
+    @triton_op("morph::project_distances", mutates_args={})
+    def _project_distances(
+        d: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pre = w.new_empty((d.numel(), 64))
+        y = gamma.new_empty(pre.shape)
+        block = 32
+        wrap_triton(_project_basis)[(triton.cdiv(d.numel(), block),)](
+            d, c, s, w, b, gamma, beta, pre, y, d.numel(), eps, block, num_warps=4
+        )
+        return y, pre
+
+    @triton_op("morph::project_distances_backward", mutates_args={})
+    def _project_grad(
+        d: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+        pre: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        dy: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        chunk = 2048
+        groups = triton.cdiv(d.numel(), chunk)
+        partial = gamma.new_empty((groups, 64, 128))
+        norm = gamma.new_empty((groups, 3, 64))
+        wrap_triton(_basis_grad)[(groups,)](
+            d,
+            c,
+            s,
+            pre,
+            gamma,
+            beta,
+            dy.contiguous(),
+            partial,
+            norm,
+            d.numel(),
+            eps,
+            64,
+            chunk,
+            num_warps=4,
+        )
+        dw = pre.new_empty((64, 128))
+        gradients = gamma.new_empty((3, 64))
+        wrap_triton(_sum_partials)[(128,)](partial, dw, groups, 8192, num_warps=4)
+        wrap_triton(_sum_partials)[(3,)](norm, gradients, groups, 192, num_warps=4)
+        return dw, gradients
+
+    class _FixedRBF(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, d, c, s, w, b, gamma, beta, eps):
+            y, pre = _project_distances(d, c, s, w, b, gamma, beta, eps)
+            ctx.save_for_backward(d, c, s, pre, gamma, beta)
+            ctx.eps = eps
+            return y
+
+        @staticmethod
+        def backward(ctx, dy):
+            dw, parts = _project_grad(*ctx.saved_tensors, dy, ctx.eps)
+            db, dg, ds = parts.unbind(0)
+            return None, None, None, dw, db.to(dw.dtype), dg, ds, None

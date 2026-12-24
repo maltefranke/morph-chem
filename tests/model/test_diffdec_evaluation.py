@@ -299,6 +299,8 @@ def test_checkpoint_sampling_cli_uses_fixed_cuts_and_every_attempt(
         tmp_path, pocket_scaffolds, monkeypatch
     )
     base = wrapped.base_dataset
+    # The in-process CLI sets global matmul precision to "medium".
+    previous_precision = torch.get_float32_matmul_precision()
     try:
         condition = cached_cut_conditions(wrapped)[0]
         entries, table = _published_fixture(base, condition)
@@ -369,4 +371,5 @@ def test_checkpoint_sampling_cli_uses_fixed_cuts_and_every_attempt(
         assert saved.model.module.integrator.num_integration_steps == 2
         assert saved.data.pocket_vocab is not None
     finally:
+        torch.set_float32_matmul_precision(previous_precision)
         base.close()

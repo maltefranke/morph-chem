@@ -1,0 +1,93 @@
+# @package _global_
+defaults:
+  - /default
+  - _self_
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${oc.env:MORPH_RUN_ROOT,${hydra:runtime.cwd}/outputs}/${hydra:runtime.choices.data}/tfpo/${now:%Y-%m-%d}/${oc.env:MORPH_RUN_ID}
+
+data:
+  datamodule:
+    batch_size:
+      test: 128
+
+rl:
+  # Set bundle to a downloaded directory to use its saved config and source prior.
+  # With a bundle, ckpt may be omitted; bundle_epoch=null selects its latest epoch.
+  bundle: null
+  bundle_epoch: null
+  # Inspect a bundle without drawing rollouts, creating an optimizer, or logging.
+  # This preserves its sampler settings instead of applying the RL overrides.
+  load_only: false
+  # null follows the checkpoint: base EMA, or live weights from an RL checkpoint.
+  use_ema: null
+  pocket:
+    # Bundle-style positions [N,3] in centered Angstroms and elements [N].
+    npz: null
+    id: null
+    # Optional translation from the centered NPZ frame into the full receptor.
+    lig_center: null
+  ckpt: ???
+  save: ${hydra:runtime.output_dir}/tfpo.pt
+  save_best: ${hydra:runtime.output_dir}/tfpo_best.pt
+  # Budget-indexed checkpoints every N updates; null disables them.
+  save_every: null
+  device: auto
+  seed: 0
+  log_every: 1
+  n_updates: ???
+  # Checked after complete optimizer updates; reserve allocation time for eval.
+  max_seconds: null
+  lr: ???
+  max_atoms: ???
+  insertion_probability_ceiling: 0.999
+  # Submodules of model to hold at their loaded weights, e.g.
+  # [heads.heads.ins_rate_head, insertion_head]. Names must resolve.
+  freeze_modules: []
+  best:
+    metric: reward_mean
+    ema_beta: 0.9
+    warmup_steps: 3
+  evaluation:
+    enabled: false
+    include_initial: false
+    n_mols_per_seed: 1000
+    seeds: [42, 1042, 2042]
+    batch_size: 16
+  tfpo:
+    sigma_explore: 0.05
+    sigma_ins: 0.05
+    num_integration_steps: 100
+    group_size: 8
+    clip_eps: 0.2
+    kl_coef: 0.02
+    kl_omit_pos: true
+    # Channels sampled but not scored by the surrogate, and channels left out
+    # of the KL anchor. Names come from morph.rl.log_prob.CHANNELS.
+    score_omit_channels: []
+    kl_omit_channels: []
+    update_passes: 2
+    # Number of recorded states per replay forward/backward. Larger uses more memory.
+    replay_chunk_size: 1
+    max_grad_norm: 1.0
+    log_ratio_clamp: 20.0
+  reward:
+    name: ???
+    wrappers:
+      validity_gate:
+        enabled: false
+      scaffold_diversity:
+        enabled: false
+        bucket_size: 10
+        penalty: 0.5
+        diversity_bucket: canonical_smiles
+        window_batches: 50
+        generic_scaffold: true
+  wandb:
+    enabled: true
+    project: ???
+    name: ${oc.env:MORPH_RUN_ID,tfpo}
+    group: null

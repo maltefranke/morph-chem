@@ -19,6 +19,7 @@ from pathlib import Path
 
 from rdkit import Chem, rdBase
 
+from morph.performance import active_preset, performance_mode
 from morph.utils.metrics.diffdec import (
     DIFFDEC_REVISION,
     DIFFDEC_SAMPLES_PER_CONDITION,
@@ -26,6 +27,7 @@ from morph.utils.metrics.diffdec import (
     read_diffdec_records,
     write_diffdec_records,
 )
+from morph.utils.run_config import runtime_scope
 
 
 def _write_json(path, obj):
@@ -187,6 +189,8 @@ def _format_prediction(graph, vocab):
         return None, "", f"{type(exc).__name__}: {exc}"
 
 
+@performance_mode(workload="generation")
+@runtime_scope(preserve_rng=True)
 def sample_records(args):
     """Generate the 100 attempts per condition used in DiffDec, then score them."""
     import torch  # noqa: PLC0415
@@ -202,10 +206,12 @@ def sample_records(args):
         published_cut_conditions,
     )
     from morph.dataset.core.atomic_data import iter_geometry  # noqa: PLC0415
+    from morph.inference.generate import prepare_conditional_sampler  # noqa: PLC0415
 
     module, wrapped, cfg = _build_task(args)
     base = wrapped.base_dataset
     try:
+        precision = prepare_conditional_sampler(module, args.device, args.precision)
         if args.diffdec_data:
             entries = torch.load(
                 args.diffdec_data, map_location="cpu", weights_only=False
@@ -233,6 +239,9 @@ def sample_records(args):
         _write_json(args.output_dir / "conditions.json", conditions)
         OmegaConf.save(cfg, args.output_dir / "config.yaml", resolve=True)
         provenance = {
+            "preset": active_preset(),
+            "precision": precision,
+            "compiled": module.is_compiled,
             "checkpoint": str(args.checkpoint.resolve()),
             "checkpoint_sha256": _file_sha256(args.checkpoint),
             "config": str(args.config.resolve()),
@@ -267,7 +276,10 @@ def sample_records(args):
                 # Retain the input pocket to restore the original receptor frame.
                 input_pockets = batch[0].contexts["pocket"].to_data_list()
                 batch = tuple(graph.to(args.device) for graph in batch)
-                final = module.sample(batch, batch_idx, return_traj=False).cpu()
+                with torch.autocast(
+                    "cuda", dtype=torch.bfloat16, enabled=precision == "bf16-mixed"
+                ):
+                    final = module.sample(batch, batch_idx, return_traj=False).cpu()
                 frames = final.to_data_list()
                 for graph, before in zip(frames, input_pockets, strict=True):
                     after = graph.contexts["pocket"]
@@ -331,6 +343,7 @@ def main(argv=None):
     )
     parser.add_argument("--split", choices=("test", "val"), default="test")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--precision", choices=("32-true", "bf16-mixed"))
     parser.add_argument("--weights", choices=("ema", "current"))
     parser.add_argument("--steps", type=int)
     parser.add_argument("--batch-size", type=int, default=16)

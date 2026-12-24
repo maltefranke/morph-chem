@@ -7,7 +7,7 @@ implementation: torch
 optimizer:
   # no _target_ -> triggers Muon path in configure_optimizers
   # Set MORPH_MUON_EXECUTION=cuda_graph to opt into CUDA graph replay.
-  execution: ${oc.env:MORPH_MUON_EXECUTION,native}
+  execution: ${morph.performance:${trainer.do_train},MUON_EXECUTION,native}
   lr: 0.01
   momentum: 0.95
   weight_decay: 0.0

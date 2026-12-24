@@ -12,6 +12,7 @@ from morph.dataset.core.representation import (
 )
 from morph.dataset.core.vocab import Vocab
 from morph.flow_matching.prior import sample_prior_graph
+from morph.performance import active_preset, configure_performance
 
 
 def uniform_n_atoms_range(distributions, padding: int = 5) -> tuple[int, int]:
@@ -192,8 +193,28 @@ def train_collate_fn(batch, *, context_names=()):
         for sample in (item if isinstance(item, list) else [item])
     ]
     mols_t, mols_1, insertions, times = zip(*samples, strict=True)
+    current = chembatch_from_graphs(list(mols_t), context_names=context_names)
+    if current.contexts and active_preset() == "training":
+        # Compute both variable-length selections in the worker. Loose tensor
+        # attributes follow the batch through pinning and device transfer.
+        for context in current.contexts.values():
+            present = context.num_nodes_per_graph > 0
+            if not present.any():
+                continue
+            if not present.all():
+                context._active_graphs = present.nonzero().flatten()
+                context._active_queries = present[current.batch].nonzero().flatten()
+            # Both packed sequences use the same graph order. Omit empty
+            # contexts from both, including their corresponding queries.
+            counts = torch.stack(
+                (current.num_nodes_per_graph, context.num_nodes_per_graph)
+            )
+            offsets = counts[:, present].cumsum(1, dtype=torch.int32)
+            context._query_offsets, context._key_offsets = torch.nn.functional.pad(
+                offsets, (1, 0)
+            ).unbind()
     return (
-        chembatch_from_graphs(list(mols_t), context_names=context_names),
+        current,
         chembatch_from_graphs(list(mols_1)),
         collate_insertion_targets(list(insertions), [mol.num_nodes for mol in mols_t]),
         torch.stack(times),
@@ -209,8 +230,10 @@ def eval_collate_fn(batch, *, context_names=()):
     )
 
 
-def worker_init_fn(_worker_id):
+def worker_init_fn(_worker_id, *, performance=None):
     """Seed numpy per worker so scipy/numpy randomness diverges across workers."""
+    if performance is not None:
+        configure_performance(performance.workload, config=performance)
     info = torch.utils.data.get_worker_info()
     seed = info.seed % (2**32)
     np.random.seed(seed)

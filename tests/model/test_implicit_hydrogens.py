@@ -8,12 +8,81 @@ import torch
 from hydra import compose, initialize_config_dir
 from rdkit import Chem
 from rdkit.Chem import AllChem
+from rdkit.Chem.Descriptors import NumRadicalElectrons
 
 from morph.dataset.core.atomic_data import make_chem_atomic
+from morph.dataset.core.containers import ChemAtomicData
 from morph.dataset.core.conversion import mol_to_data
 from morph.utils.metrics.chemistry import Validity, calc_valence_table_stabilities
-from morph.utils.rdkit_utils import IDX_BOND_MAP, mol_is_valid, tensors_to_rdkit_mol
+from morph.utils.rdkit_utils import (
+    IDX_BOND_MAP,
+    mol_is_valid,
+    sanitized_mol_is_valid,
+    tensors_to_rdkit_mol,
+)
 from morph.utils.vocab_utils import z_to_atom_types
+
+
+@pytest.mark.parametrize("smiles", ["", "CCO", "C.C", "[NH4+]", "[CH3]", "c1cc[nH]c1"])
+def test_validity_of_sanitized_molecule_matches_full_check(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    for radicals in (False, True):
+        for charged in (False, True):
+            assert sanitized_mol_is_valid(mol, radicals, charged) == mol_is_valid(
+                mol, radicals, charged
+            )
+
+
+@pytest.mark.parametrize(
+    "smiles", ["C", "C[CH2]", "C[CH]", "C[C]", "[H]", "[NH4+]", "[O][O]"]
+)
+def test_radical_filter_matches_electron_count(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    assert sanitized_mol_is_valid(mol) == (NumRadicalElectrons(mol) == 0)
+    assert sanitized_mol_is_valid(mol, allow_radical=True)
+
+
+def test_rdkit_atom_templates_are_copied_per_molecule():
+    def build(charge, implicit):
+        mol = tensors_to_rdkit_mol(
+            ["N"],
+            torch.zeros(1, 3).numpy(),
+            [charge],
+            [],
+            [],
+            sanitize=False,
+            implicit_hydrogens=implicit,
+        )
+        return mol.GetAtomWithIdx(0)
+
+    atom = build(1, True)
+    atom.SetFormalCharge(-1)
+    atom.SetNoImplicit(True)
+    assert build(1, True).GetFormalCharge() == 1
+    assert not build(1, True).GetNoImplicit()
+    assert build(0, False).GetNoImplicit()
+    assert build(0, False).GetFormalCharge() == 0
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+@pytest.mark.parametrize("no_bond", [0, 2])
+def test_rdkit_bond_lookup_sums_duplicates_and_preserves_missing_labels(
+    clipped, no_bond
+):
+    endpoints = [(1, 2), (0, 1), (2, 0), (0, 1)]
+    labels = [1, 1, 2, 2]
+    if clipped:
+        endpoints.append((7, 0))
+        labels.append(1)
+    graph = ChemAtomicData(
+        positions=torch.zeros(3, 3),
+        atom_types=torch.zeros(3, dtype=torch.long),
+        edge_types=torch.tensor(labels),
+        neighbor_list=torch.tensor(endpoints),
+    )
+    actual, pairs = graph.get_edge_types_triu(no_bond)
+    assert actual.tolist() == [3, no_bond, 1]
+    assert pairs.tolist() == [[0, 0, 1], [1, 2, 2]]
 
 
 @pytest.mark.parametrize(

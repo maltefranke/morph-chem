@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from morph.dataset.core.containers import ChemAtomicData, iter_geometry
+from morph.native import cpu_enabled
+from morph.performance import active_preset
 from morph.utils.graph_math import unsorted_segment_sum
 
 if TYPE_CHECKING:
@@ -326,6 +328,17 @@ class ChemBatch:
     def pin_memory(self) -> ChemBatch:
         """Pin CPU tensor storage in place for asynchronous CUDA transfer."""
         for key, value in self._data.items():
+            if (
+                key in ("edge_index", "edge_types", "lambda_e_sub")
+                and hasattr(self, "_packed_training_pairs")
+            ) or (
+                key == "edge_types" and getattr(self, "_packed_training_target", False)
+            ):
+                # Pin the lossless pair payload in _extra_attrs only.
+                continue
+            if key == "edge_index" and getattr(self, "_shares_training_edges", False):
+                # The transfer hook reuses the current state's CUDA indices.
+                continue
             self._data[key] = value.pin_memory()
         object.__setattr__(self, "_batch_idx", self._batch_idx.pin_memory())
         object.__setattr__(self, "_node_counts", self._node_counts.pin_memory())
@@ -628,35 +641,56 @@ def chembatch_from_graphs(
         )
 
     device = positions.device
-    edge_parts = []
-    batch_parts = []
-    offset = 0
-    for graph_idx, graph in enumerate(graphs):
-        if graph.edge_index is not None and graph.edge_index.numel() > 0:
-            edge_parts.append(graph.edge_index + offset)
-        batch_parts.append(
-            torch.full((graph.num_nodes,), graph_idx, dtype=torch.long, device=device)
+    sizes = [g.num_nodes for g in graphs]
+    neighbors = [g.neighbor_list for g in graphs]
+    if (
+        cpu_enabled()
+        and device.type == "cpu"
+        and active_preset() == "training"
+        and all(
+            x is not None and x.dtype == torch.long and x.device.type == "cpu"
+            for x in neighbors
         )
-        offset += graph.num_nodes
-    edge_index = (
-        torch.cat(edge_parts, dim=1)
-        if edge_parts
-        else torch.empty((2, 0), dtype=torch.long, device=device)
-    )
+    ):
+        edge_index, batch_idx, nodes, edges = (
+            torch.ops.morph_native.collate_graph_indices(neighbors, sizes)
+        )
+    else:
+        nodes = edges = None
+        edge_parts = []
+        batch_parts = []
+        offset = 0
+        for graph_idx, (neighbor, size) in enumerate(
+            zip(neighbors, sizes, strict=True)
+        ):
+            if neighbor is not None and neighbor.numel() > 0:
+                edge_parts.append(neighbor.t() + offset)
+            batch_parts.append(
+                torch.full((size,), graph_idx, dtype=torch.long, device=device)
+            )
+            offset += size
+        edge_index = (
+            torch.cat(edge_parts, dim=1)
+            if edge_parts
+            else torch.empty((2, 0), dtype=torch.long, device=device)
+        )
+        batch_idx = torch.cat(batch_parts)
     batch = batch_from_flat(
         positions,
         atom_types,
         charge_types,
         edge_types,
         edge_index,
-        torch.cat(batch_parts),
+        batch_idx,
         num_graphs=len(graphs),
         node_extras=node_extras,
         edge_extras=_gather(edge_keys),
         system_extras=_gather(system_keys),
         _already_sorted=True,
+        _node_counts=nodes,
+        _edge_counts=edges,
     )
-    object.__setattr__(batch, "_max_seqlen_cache", max(g.num_nodes for g in graphs))
+    object.__setattr__(batch, "_max_seqlen_cache", max(sizes))
     # A missing context contributes an empty graph, retaining molecule graph IDs
     # for mixed conditional/unconditional batches and recursive context batches.
     for name in sorted(

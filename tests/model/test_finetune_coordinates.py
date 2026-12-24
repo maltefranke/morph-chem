@@ -286,18 +286,19 @@ def test_sampling_charge_policy_applies_at_every_step(freeze_charges, with_scaff
 
 @pytest.mark.parametrize("return_traj", [False, True])
 @pytest.mark.parametrize("t_start", [0.0, 0.5])
-def test_sampling_always_marks_the_final_iteration(return_traj, t_start):
+@pytest.mark.parametrize("num_steps", [None, 3])
+def test_sampling_always_marks_the_final_iteration(return_traj, t_start, num_steps):
     class Integrator(_Integrator):
         def __init__(self):
             self.final_steps = []
+            self.num_integration_steps = 100
 
-        @staticmethod
-        def get_time_steps():
+        def get_time_steps(self, num_steps=None):
             # Use the real default grid, including its endpoint below one.
             integrator = object.__new__(RateIntegrator)
             integrator.time_strategy = "log"
-            integrator.num_integration_steps = 100
-            return integrator.get_time_steps()
+            integrator.num_integration_steps = self.num_integration_steps
+            return integrator.get_time_steps(num_steps)
 
         def integrate_step_gnn(self, *, is_final, **kwargs):
             self.final_steps.append(is_final)
@@ -306,16 +307,22 @@ def test_sampling_always_marks_the_final_iteration(return_traj, t_start):
     harness = _SamplingHarness()
     harness.integrator = Integrator()
     result = harness.sample(
-        _sampling_batch(), batch_idx=0, return_traj=return_traj, t_start=t_start
+        _sampling_batch(),
+        batch_idx=0,
+        return_traj=return_traj,
+        t_start=t_start,
+        num_integration_steps=num_steps,
     )
 
     flags = harness.integrator.final_steps
+    assert harness.integrator.num_integration_steps == 100
     assert flags[-1] is True
     assert not any(flags[:-1])
+    full_count = 100 if num_steps is None else num_steps
     if t_start == 0.0:
-        assert len(flags) == 100
+        assert len(flags) == full_count
     else:
-        assert 0 < len(flags) < 100
+        assert 0 < len(flags) < full_count
     if return_traj:
         assert len(result[0]) == len(flags) + 1
 

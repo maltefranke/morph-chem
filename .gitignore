@@ -104,6 +104,7 @@ celerybeat.pid
 
 # Environments
 .venv
+.venv-scoring
 env/
 venv/
 ENV/
@@ -216,6 +217,7 @@ assets/model_ckpts/
 # are excluded from version control.
 /scripts/*
 !scripts/preprocess.py
+!scripts/compact_lmdb.py
 !scripts/preprocess_scaffold.py
 !scripts/preprocess_properties.py
 !scripts/preprocess_pocket.py
@@ -258,6 +260,11 @@ assets/papers/*.pdf
 !tests/model/test_inference.py
 !tests/model/test_integration.py
 !tests/model/test_interpolation.py
+!tests/model/test_native_interpolation.py
+!tests/model/test_native_graph_modulation.py
+!tests/model/test_native_pair_bias.py
+!tests/model/test_performance.py
+!tests/model/test_native_symmetric_edges.py
 !tests/model/test_kernels.py
 !tests/model/test_heads.py
 !tests/model/test_lora.py
@@ -278,3 +285,15 @@ assets/papers/*.pdf
 !tests/model/test_denovo_evaluation.py
 !tests/model/test_implicit_hydrogens.py
 !tests/model/test_geom.py
+
+# Maintained RL regression tests; keep local scratch files excluded.
+!tests/rl/
+tests/rl/*
+!tests/rl/conftest.py
+!tests/rl/test_bundle.py
+!tests/rl/test_cuda.py
+!tests/rl/test_tfpo.py
+!tests/rl/test_rewards.py
+!tests/rl/test_sampling.py
+!tests/rl/test_pocket_bundle.py
+!tests/rl/test_vina_pocket.py

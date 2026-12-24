@@ -17,6 +17,13 @@ from morph.inference.bundles import (
     select_checkpoint,
 )
 from morph.inference.registry import ModelSpec, bundle_path, get_model
+from morph.performance import (
+    PerformanceConfig,
+    generation_settings,
+    performance_mode,
+    report_performance,
+    with_performance,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -129,6 +136,9 @@ class PretrainedModel:
     config: DictConfig
     bundle: ModelBundle
 
+    _performance: PerformanceConfig | None = None
+
+    @with_performance
     def generate(
         self,
         n_mols: int = 16,
@@ -156,6 +166,7 @@ class PretrainedModel:
             return_traj=return_traj,
         )
 
+    @with_performance
     def generate_to(
         self,
         on_batch: Callable[[list, list[bool]], None],
@@ -170,7 +181,8 @@ class PretrainedModel:
         Calls ``on_batch(trajectories, validity_flags)`` for each batch, including
         failures, and returns the total attempt count. Coordinates are in Angstrom.
         Use ``self.vocab`` to decode the frames. The default batch size is at most
-        32; consumers must release batches to keep memory bounded.
+        32. Release batches to keep memory bounded. With process validation
+        callbacks can lag by one batch and should leave the sampler RNG alone.
         """
         from morph.inference.generate import sample_module_batches
 
@@ -201,6 +213,9 @@ def load_pretrained(
     token: str | bool | None = None,
     steps: int = 100,
     use_ema: bool = True,
+    performance: str | PerformanceConfig | None = None,
+    compile_model: bool | None = None,
+    precision: str | None = None,
 ) -> PretrainedModel:
     """Load a catalog name, HF owner/repo ID, ModelSpec, or local bundle.
 
@@ -212,8 +227,13 @@ def load_pretrained(
     bundle; its architecture and vocabulary must match. Construction uses the
     saved portable config, not today's training defaults. Only the selected EMA
     or current network is constructed and loaded, with strict key/shape checks.
-    No remote Python code is imported. The returned module is eager, in
-    evaluation mode, and on ``device``, with gradients disabled.
+    No remote Python code is imported. The module starts in evaluation mode on
+    ``device`` with gradients disabled. By default generation runs eagerly with
+    the bundle's precision. On CUDA the generation preset defaults to
+    compilation and BF16 when supported. Explicit arguments take precedence.
+    Set performance to "fast", "reference" or "off" for this model only.
+    ``compile_model`` compiles the network on first use. ``precision`` overrides
+    the prediction Trainer's compute precision and preserves the stored weights.
     """
     if name is None and weights_dir is not None:
         spec = ModelSpec(Path(weights_dir).expanduser().name, subfolder=subfolder or "")
@@ -237,6 +257,8 @@ def load_pretrained(
         raise ValueError("device must be 'auto', 'cpu', or 'cuda'")
     if steps < 1:
         raise ValueError("steps must be positive")
+    if precision is not None and precision not in {"32-true", "bf16-mixed"}:
+        raise ValueError("precision must be '32-true' or 'bf16-mixed'")
     if checkpoint is not None and weights_dir is None:
         raise ValueError(
             "checkpoint requires weights_dir with matching inference assets"
@@ -258,34 +280,48 @@ def load_pretrained(
     import torch
     from omegaconf import OmegaConf
 
-    from morph.inference.module import build_inference_module, load_inference_weights
-
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable. Use device='cpu' or a GPU worker.")
-    cfg = OmegaConf.load(bundle.config_path)
-    dataset = cfg.data.get("dataset_name")
-    if (
-        dataset is not None
-        and str(dataset).casefold() != bundle.spec.dataset.casefold()
-    ):
-        raise ValueError("Saved config dataset_name does not match bundle metadata")
-    cfg.data.preprocessing.root = str(bundle.directory)
-    cfg.data.preprocessing.train_dataset = None
-    cfg.data.preprocessing.num_workers = 0
-    for field in ("atom_tokens", "edge_tokens", "charge_tokens", "distributions"):
-        suffix = "pt" if field == "distributions" else "txt"
-        cfg.data.preprocessing[f"{field}_path"] = str(
-            bundle.directory / f"{field}.{suffix}"
+    with performance_mode(performance, workload="generation") as settings:
+        from morph.inference.module import (
+            build_inference_module,
+            load_inference_weights,
         )
-    cfg.integrator.integrator.num_integration_steps = steps
-    cfg.model.module.use_ema_for_eval = use_ema
-    cfg.trainer.trainer.accelerator = "gpu" if device == "cuda" else "cpu"
-    cfg.trainer.trainer.devices = 1
-    cfg.trainer.trainer.strategy = "auto"
-    cfg.logging.enabled = False
-    module, vocab, distributions = build_inference_module(cfg)
-    load_inference_weights(module.model, bundle.checkpoint, use_ema=use_ema)
-    module.eval().to(device)
-    return PretrainedModel(module, vocab, distributions, cfg, bundle)
+
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable. Use device='cpu' or a GPU worker.")
+        compile_model, precision = generation_settings(device, compile_model, precision)
+        cfg = OmegaConf.load(bundle.config_path)
+        dataset = cfg.data.get("dataset_name")
+        if (
+            dataset is not None
+            and str(dataset).casefold() != bundle.spec.dataset.casefold()
+        ):
+            raise ValueError("Saved config dataset_name does not match bundle metadata")
+        cfg.data.preprocessing.root = str(bundle.directory)
+        cfg.data.preprocessing.train_dataset = None
+        cfg.data.preprocessing.num_workers = 0
+        for field in ("atom_tokens", "edge_tokens", "charge_tokens", "distributions"):
+            suffix = "pt" if field == "distributions" else "txt"
+            cfg.data.preprocessing[f"{field}_path"] = str(
+                bundle.directory / f"{field}.{suffix}"
+            )
+        cfg.integrator.integrator.num_integration_steps = steps
+        cfg.model.module.use_ema_for_eval = use_ema
+        cfg.trainer.trainer.accelerator = "gpu" if device == "cuda" else "cpu"
+        cfg.trainer.trainer.devices = 1
+        cfg.trainer.trainer.strategy = "auto"
+        if precision is not None:
+            cfg.trainer.trainer.precision = precision
+        cfg.logging.enabled = False
+        module, vocab, distributions = build_inference_module(cfg)
+        load_inference_weights(module.model, bundle.checkpoint, use_ema=use_ema)
+        module.eval().to(device)
+        if compile_model:
+            module.compile()
+        report_performance(
+            device=device,
+            precision=cfg.trainer.trainer.get("precision", "32-true"),
+            compiled=getattr(module, "is_compiled", False),
+        )
+        return PretrainedModel(module, vocab, distributions, cfg, bundle, settings)

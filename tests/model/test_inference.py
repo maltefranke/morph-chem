@@ -1,11 +1,14 @@
 """Inference regression tests."""
 
 import json
+import random
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import httpx
 import huggingface_hub
+import numpy as np
 import pytest
 import pytorch_lightning as pl
 import torch
@@ -28,12 +31,29 @@ from morph.inference.module import load_inference_weights
 from morph.inference.registry import get_model
 from morph.model.lightning._sampling import SamplingMixin
 from morph.model.lightning._setup import SetupMixin
+from morph.performance import resolve_performance
+from morph.utils.batch_validation import BatchValidator
 from morph.utils.run_config import (
     gather_rank_outputs,
 )
 
 pytestmark = pytest.mark.usefixtures("hub_catalog")
 HF_REVISION = "ab9bea92f499f03450ebc99459fce04461504a41"
+
+
+@pytest.mark.parametrize("name", ["generation", "training", "tfpo"])
+def test_performance_preset_keeps_explicit_overrides(name, monkeypatch):
+    monkeypatch.setenv("MORPH_NATIVE", "0")
+    monkeypatch.setenv("MORPH_COMPILE", "0")
+    config = resolve_performance("fast", workload=name)
+    assert config.option("NATIVE") == config.option("COMPILE") == "0"
+
+
+def test_performance_preset_defaults(monkeypatch):
+    monkeypatch.delenv("MORPH_PERFORMANCE", raising=False)
+    assert resolve_performance().mode == "off"
+    with pytest.raises(ValueError, match="MORPH_PERFORMANCE"):
+        resolve_performance("misspelled")
 
 
 def test_inference_catalog_lists_published_epochs(hub_catalog):
@@ -153,8 +173,11 @@ def test_local_bundle_rejects_reordered_vocabulary(tmp_path):
         load_pretrained("chembl3d-implicit-h", weights_dir=directory)
 
 
+@pytest.mark.parametrize(
+    "compile_model, precision", [(False, None), (True, "bf16-mixed")]
+)
 def test_local_loader_uses_saved_config_and_disables_dataset_fallback(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, compile_model, precision
 ):
 
     directory = _fake_hub_bundle(tmp_path)
@@ -168,7 +191,7 @@ def test_local_loader_uses_saved_config_and_disables_dataset_fallback(
             },
             "integrator": {"integrator": {"num_integration_steps": 100}},
             "model": {"module": {"use_ema_for_eval": True}},
-            "trainer": {"trainer": {}},
+            "trainer": {"trainer": {"precision": "32-true"}},
             "logging": {"enabled": True},
         }
     )
@@ -179,6 +202,8 @@ def test_local_loader_uses_saved_config_and_disables_dataset_fallback(
         directory / "epoch_300.ckpt",
     )
 
+    compiled_after_load = []
+
     def build(saved_cfg):
         preprocessing = saved_cfg.data.preprocessing
         assert preprocessing.train_dataset is None
@@ -187,6 +212,9 @@ def test_local_loader_uses_saved_config_and_disables_dataset_fallback(
         assert preprocessing.atom_tokens_path == str(directory / "atom_tokens.txt")
         module = torch.nn.Module()
         module.model = torch.nn.Linear(2, 2)
+        module.compile = lambda: compiled_after_load.append(
+            module.model.weight.detach().clone()
+        )
         return module, "vocab", "distributions"
 
     def unexpected_download(*_args, **_kwargs):
@@ -195,12 +223,21 @@ def test_local_loader_uses_saved_config_and_disables_dataset_fallback(
     monkeypatch.setattr(inference_module, "build_inference_module", build)
     monkeypatch.setattr(hub, "download_pretrained", unexpected_download)
     model = hub.load_pretrained(
-        "chembl3d-implicit-h", weights_dir=tmp_path, steps=12, use_ema=False
+        "chembl3d-implicit-h",
+        weights_dir=tmp_path,
+        steps=12,
+        use_ema=False,
+        compile_model=compile_model,
+        precision=precision,
     )
     assert not model.module.training
     assert model.config.integrator.integrator.num_integration_steps == 12
     assert model.config.model.module.use_ema_for_eval is False
     torch.testing.assert_close(model.module.model.weight, source.weight)
+    assert model.config.trainer.trainer.precision == (precision or "32-true")
+    assert len(compiled_after_load) == int(compile_model)
+    if compile_model:
+        torch.testing.assert_close(compiled_after_load[0], source.weight)
 
 
 @pytest.mark.parametrize("use_ema", [True, False])
@@ -289,7 +326,13 @@ def test_models_cli_lists_without_model_loading_and_reports_invalid_epoch():
     assert "completed training epochs" in result.output
 
 
-def test_generate_cli_forwards_hub_and_sampling_options(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("flags", "compile_model"),
+    [([], None), (["--compile"], True), (["--no-compile"], False)],
+)
+def test_generate_cli_forwards_hub_and_sampling_options(
+    monkeypatch, tmp_path, flags, compile_model
+):
 
     calls = {}
 
@@ -307,11 +350,6 @@ def test_generate_cli_forwards_hub_and_sampling_options(monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(hub, "load_pretrained", load)
-    monkeypatch.setattr(
-        generation,
-        "record_mol",
-        lambda *_a: {"smiles": None, "n_atoms": None, "logp": None},
-    )
     result = CliRunner().invoke(
         cli,
         [
@@ -324,6 +362,11 @@ def test_generate_cli_forwards_hub_and_sampling_options(monkeypatch, tmp_path):
             "--device",
             "cpu",
             "--no-ema",
+            *flags,
+            "--performance",
+            "fast",
+            "--precision",
+            "bf16-mixed",
             "--steps",
             "12",
             "--batch",
@@ -338,6 +381,9 @@ def test_generate_cli_forwards_hub_and_sampling_options(monkeypatch, tmp_path):
     assert calls["load"][1]["epoch"] == 100
     assert calls["load"][1]["local_files_only"] is True
     assert calls["load"][1]["use_ema"] is False
+    assert calls["load"][1]["performance"] == "fast"
+    assert calls["load"][1]["compile_model"] is compile_model
+    assert calls["load"][1]["precision"] == "bf16-mixed"
     assert calls["load"][1]["steps"] == 12
     assert calls["sample"]["n_mols"] == calls["sample"]["batch_size"] == 1
     assert "wrote 0/1 attempts" in result.output
@@ -370,6 +416,7 @@ def _sampling_distributions():
 
 @pytest.mark.parametrize("strategy", ["uniform", "empirical"])
 def test_prior_loader_is_lazy_and_uses_an_isolated_random_stream(monkeypatch, strategy):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "off")
     sample = prior.sample_prior_graph
     calls = []
 
@@ -393,6 +440,201 @@ def test_prior_loader_is_lazy_and_uses_an_isolated_random_stream(monkeypatch, st
     torch.testing.assert_close(first.x, repeated.x)
     torch.testing.assert_close(first.a, repeated.a)
     torch.testing.assert_close(first.e, repeated.e)
+
+
+@pytest.mark.parametrize("strategy", ["uniform", "empirical"])
+def test_direct_prior_batches_match_seed_and_tail(monkeypatch, strategy):
+    dist = _sampling_distributions()
+    dist.atom_type_distribution = torch.tensor([0.1, 0.2, 0.7])
+    dist.charge_type_distribution = torch.tensor([0.7, 0.3])
+    dist.edge_type_distribution = torch.tensor([0.5, 0.3, 0.2])
+    dist.n_atoms_distribution = torch.tensor([0.0, 0.0, 0.2, 0.2, 0.2, 0.4])
+
+    def run(mode, executor=None):
+        monkeypatch.setenv("MORPH_PERFORMANCE", "generation" if mode == "1" else "off")
+        torch.manual_seed(931)
+        loader = generation._prior_loader(
+            dist,
+            11,
+            batch_size=4,
+            n_atoms_strategy=strategy,
+            prefetch_executor=executor,
+        )
+        batches = []
+        for drawn, target in loader:
+            assert drawn.x.data_ptr() != target.x.data_ptr()
+            batches.append(
+                (
+                    drawn.x,
+                    drawn.a,
+                    drawn.c,
+                    drawn.e,
+                    drawn.edge_index,
+                    drawn.batch,
+                    target.x,
+                    torch.rand(5),
+                )
+            )
+        return batches
+
+    expected = run("0")
+    torch.testing.assert_close(run("1"), expected, rtol=0, atol=0)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        torch.testing.assert_close(run("1", executor), expected, rtol=0, atol=0)
+
+
+class _ValidationHarness(SamplingMixin, pl.LightningModule):
+    def __init__(self, *, corrupt=False):
+        super().__init__()
+        self.distributions = _sampling_distributions()
+        self.vocab = Vocab(
+            atom_tokens=["C"], edge_tokens=["<NO_BOND>", "1", "2"], charge_tokens=["0"]
+        )
+        self.representation = SimpleNamespace(requires_topology=True)
+        self.allow_charged = False
+        self.draws = 0
+        self.corrupt = corrupt
+
+    def sample(self, batch, batch_idx, return_traj):
+        self.draws += 1
+        n = batch[0].num_graphs
+        # Disconnected pairs, single bonds and duplicated directed bonds.
+        src = torch.arange(n) * 2
+        edges = torch.stack([src, src + 1, src, src + 1], dim=1).flatten()
+        labels = torch.tensor([[0, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 1]])
+        labels = labels[(torch.arange(n) + batch_idx) % 3].flatten()
+        if self.corrupt:
+            labels[0] = 99
+        mols = batch_from_flat(
+            torch.randn(2 * n, 3),
+            torch.zeros(2 * n, dtype=torch.long),
+            torch.zeros(2 * n, dtype=torch.long),
+            labels,
+            torch.stack([edges, edges ^ 1]),
+            torch.arange(n).repeat_interleave(2),
+            num_graphs=n,
+        )
+        if return_traj:
+            return [[mol] for mol in mols.to_data_list()]
+        return mols
+
+
+def test_seeded_generation_restores_random_streams_on_callback_error(monkeypatch):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "reference")
+    module = _ValidationHarness()
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    cpu = torch.get_rng_state()
+    cuda = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+
+    def fail(*_args):
+        random.random()
+        np.random.random()
+        torch.rand(3)
+        if cuda is not None:
+            torch.rand(3, device="cuda")
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        generation.sample_module_batches(
+            module, _sampling_config(), fail, n_mols=3, seed=12
+        )
+    assert random.getstate() == python_state
+    np.testing.assert_equal(np.random.get_state(), numpy_state)
+    assert torch.equal(torch.get_rng_state(), cpu)
+    if cuda is not None:
+        assert torch.equal(torch.cuda.get_rng_state(), cuda)
+
+
+def test_parallel_validation_preserves_order_tail_and_rng(monkeypatch):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+
+    def run(workers):
+        monkeypatch.setenv("MORPH_VALIDATION_WORKERS", str(workers))
+        module = _ValidationHarness()
+        values, calls = [], []
+
+        def collect(trajs, flags):
+            calls.append((module.draws, len(trajs)))
+            for (mol,), valid in zip(trajs, flags, strict=True):
+                values.append((mol.x, mol.a, mol.c, mol.e, mol.edge_index, valid))
+
+        count = generation.sample_module_batches(
+            module, _sampling_config(), collect, n_mols=11, batch_size=5, seed=25
+        )
+        assert count == len(values) == 11
+        assert not hasattr(module, "_batch_validator")
+        assert module.trainer.predict_loop.predictions == []
+        return calls, values, torch.get_rng_state()
+
+    before = torch.get_rng_state()
+    _, expected, rng = run(0)
+    assert torch.equal(before, rng)
+    calls, actual, after = run(2)
+    assert calls == [(2, 5), (3, 5), (3, 1)]
+    assert {v[-1] for v in actual} == {True, False}
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(after, rng, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("corrupt", [True, False])
+def test_parallel_validation_cleanup_after_error(monkeypatch, corrupt):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+    monkeypatch.setenv("MORPH_VALIDATION_WORKERS", "1")
+    module = _ValidationHarness(corrupt=corrupt)
+
+    def fail(*_args):
+        raise RuntimeError("consumer failed")
+
+    with pytest.raises(IndexError if corrupt else RuntimeError):
+        generation.sample_module_batches(
+            module, _sampling_config(), fail, n_mols=5, batch_size=3
+        )
+    assert not hasattr(module, "_batch_validator")
+    assert not any(
+        type(cb).__name__ == "BatchConsumer" for cb in module.trainer.callbacks
+    )
+
+
+def test_validation_fallback_drains_pending_batch_before_delivery(monkeypatch):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+    monkeypatch.setenv("MORPH_VALIDATION_WORKERS", "1")
+    original = BatchValidator.submit
+    module = _ValidationHarness()
+
+    def skip_middle(validator, batch):
+        if module.draws == 2:
+            return None
+        return original(validator, batch)
+
+    monkeypatch.setattr(BatchValidator, "submit", skip_middle)
+    seen = []
+    generation.sample_module_batches(
+        module,
+        _sampling_config(),
+        lambda _, flags: seen.append(flags),
+        n_mols=7,
+        batch_size=3,
+    )
+    assert seen == [[False, True, True], [True, True, False], [True]]
+
+
+@pytest.mark.parametrize(("n_mols", "traj"), [(3, False), (7, True)])
+def test_single_batch_and_trajectories_skip_validation_pool(monkeypatch, n_mols, traj):
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+    monkeypatch.setenv("MORPH_VALIDATION_WORKERS", "2")
+    monkeypatch.setattr(
+        "morph.utils.batch_validation.validation_workers",
+        lambda *_: pytest.fail("unexpected validation pool"),
+    )
+    module = _ValidationHarness()
+    generation.sample_module_batches(
+        module,
+        _sampling_config(),
+        lambda *_: None,
+        n_mols=n_mols,
+        batch_size=3,
+        return_traj=traj,
+    )
 
 
 class _PredictionHarness(pl.LightningModule):
@@ -504,16 +746,13 @@ def test_cli_streams_sdf_and_trajectory_batches_without_mixing_runs(
         generate_to=generate_to,
     )
     monkeypatch.setattr(hub, "load_pretrained", lambda *_a, **_kw: model)
-    monkeypatch.setattr(generation, "final_mol", lambda *_: Chem.MolFromSmiles("CC"))
-    monkeypatch.setattr(
-        generation,
-        "record_mol",
-        lambda *_: {
-            "smiles": "CC",
-            "n_atoms": 2,
-            "logp": 1.0,
-        },
-    )
+    decoded = []
+
+    def decode(traj, vocab):
+        decoded.append(int(traj[-1]))
+        return Chem.MolFromSmiles("CC")
+
+    monkeypatch.setattr(generation, "final_mol", decode)
     args = [
         "generate",
         "--batch",
@@ -527,6 +766,7 @@ def test_cli_streams_sdf_and_trajectory_batches_without_mixing_runs(
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     assert "wrote 2/3 attempts" in result.output
+    assert decoded == [0, 1, 2]
     assert "valid: 2/3 | unique SMILES: 1" in result.output
     assert len(list(Chem.SDMolSupplier(str(output)))) == 2
     files = sorted((tmp_path / "samples_trajs").glob("*.pt"))

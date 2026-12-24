@@ -1,0 +1,7 @@
+# Require CUDA even when the native extension is disabled or built for workers only.
+defaults:
+  - trainer
+  - _self_
+
+trainer:
+  accelerator: cuda

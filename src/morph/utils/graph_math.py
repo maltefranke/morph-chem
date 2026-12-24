@@ -5,6 +5,22 @@ from functools import cache
 import torch
 from torch_geometric.utils import to_dense_adj
 
+from morph.performance import active_preset
+
+
+def use_static_losses():
+    """Use fixed-size reductions when the training recipe requests them."""
+    return (
+        active_preset() == "training"
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
+def substitution_rows(edge_index, rates):
+    """Positive upper-triangle labels in the original directed edge order."""
+    src, dst = edge_index
+    return ((src < dst) & (rates.reshape(-1) > 0)).nonzero(as_tuple=True)[0]
+
 
 def edge_types_to_symmetric(edge_index, edge_types, num_atoms):
     """
@@ -74,9 +90,6 @@ def unsorted_segment_sum(data, segment_ids, num_segments):
 def unsorted_segment_mean(data, segment_ids, num_segments):
     """Mean of ``data`` rows per segment; empty segments yield 0.
 
-    Counts via ``bincount`` (one 1-D op of shape ``(num_segments,)``) instead of
-    scattering a full ``ones_like(data)``.
-
     Args:
         data: Shape (N, K) - values to aggregate.
         segment_ids: Shape (N,) - segment index in [0, num_segments) per row.
@@ -88,11 +101,24 @@ def unsorted_segment_mean(data, segment_ids, num_segments):
     return unsorted_segment_mean_and_count(data, segment_ids, num_segments)[0]
 
 
-def unsorted_segment_mean_and_count(data, segment_ids, num_segments):
-    """Return per-segment means and the un-clamped number of contributing rows."""
+def unsorted_segment_mean_and_count(data, segment_ids, num_segments, *, mask=None):
+    """Pool rows per graph, optionally excluding unsupervised rows from both sums."""
+    if mask is not None:
+        data = data.masked_fill(~mask[:, None], 0)
     result = data.new_zeros((num_segments, data.size(1)))
     result.index_add_(0, segment_ids, data)
-    count = torch.bincount(segment_ids, minlength=num_segments)
+    if mask is not None or use_static_losses():
+        # bincount still checks the largest ID on the host with minlength set.
+        # The batch already supplies the exact number of graphs.
+        count = segment_ids.new_zeros(num_segments, dtype=torch.long)
+        increments = (
+            torch.ones_like(segment_ids, dtype=torch.long)
+            if mask is None
+            else mask.long()
+        )
+        count.index_add_(0, segment_ids, increments)
+    else:
+        count = torch.bincount(segment_ids, minlength=num_segments)
     return result / count.clamp(min=1).unsqueeze(1), count
 
 

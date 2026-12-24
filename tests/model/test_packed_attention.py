@@ -35,6 +35,116 @@ def _complete_ragged_edges(
     return edge_index[0], edge_index[1]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triangle_expansion_matches_ragged_scatter(dtype):
+    from morph.model.layers.packed_attention import expand_triangle
+
+    for n in (1, 32, 52, 67, 128):
+        counts = torch.tensor([0, 1, 1, n // 2, n], device="cuda")
+        diagonal = torch.randn(1, 16, device="cuda", dtype=dtype)
+        dense = diagonal.new_full((len(counts), 16, n, n), -torch.inf)
+        blocks = []
+        for g, size in enumerate(counts.tolist()):
+            i, j = torch.triu_indices(size, size, offset=1, device="cuda")
+            block = torch.randn(i.numel(), 16, device="cuda", dtype=dtype)
+            blocks.append(block)
+            dense[g, :, i, j] = dense[g, :, j, i] = block.T
+            idx = torch.arange(size, device="cuda")
+            dense[g, :, idx, idx] = diagonal.T
+        actual = expand_triangle(torch.cat(blocks), diagonal, counts, n)
+        torch.testing.assert_close(actual, dense, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+@pytest.mark.parametrize("compiled", [False, True])
+def test_generation_pair_geometry_matches_ragged_bias(monkeypatch, compiled):
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 required")
+    torch.manual_seed(313)
+    layer = PairBias(RBFEmbedding(), 64, 32, 16, 32, num_atom_types=10).cuda().eval()
+    layer.rbf_embedding.projection[0].bias.normal_(std=0.1)
+    layer.atom_pair_embedding.weight.normal_()
+    probe = torch.ones(7, device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert layer._can_fuse_geometry(probe)
+        assert not layer._can_fuse_geometry(probe[:0])
+        for bypassed in (
+            layer.act,
+            layer.down_proj,
+            layer.rbf_embedding,
+            layer.rbf_embedding.projection[1],
+        ):
+            with bypassed.register_forward_hook(lambda *_: None):
+                assert not layer._can_fuse_geometry(probe)
+        monkeypatch.setattr(attention, "fast_generation", lambda: True)
+        run = torch.compile(layer, dynamic=True, fullgraph=True) if compiled else layer
+        for sizes in ([8, 9], [8, 9, 2], [1, 7, 12, 32]):
+            n = max(sizes)
+            counts = torch.tensor(sizes, device="cuda")
+            rows, cols = (e.cuda() for e in _complete_ragged_edges(counts))
+            upper = torch.where(rows < cols)[0]
+            batch = torch.arange(len(sizes), device="cuda").repeat_interleave(counts)
+            x = torch.randn(len(batch), 3, device="cuda")
+            edges = torch.randn(len(upper), 32, device="cuda", dtype=torch.bfloat16)
+            atoms = torch.randint(10, (len(batch),), device="cuda")
+            args = (x, (rows, cols), edges, batch, len(sizes), n, atoms, counts)
+            kwargs = dict(
+                triu_edge_positions=upper, compact_embedding=True, projected_edges=True
+            )
+            bias, mask, dist = run(*args, canonical_triangle=True, **kwargs)
+            expected, expected_mask, expected_dist = layer(
+                *args, canonical_triangle=False, **kwargs
+            )
+            assert torch.equal(mask, expected_mask)
+            assert torch.equal(bias.isneginf(), expected.isneginf())
+            valid = expected.isfinite()
+            for actual, ref in ((bias[valid], expected[valid]), (dist, expected_dist)):
+                assert actual.dtype == ref.dtype
+                assert (
+                    actual.float() - ref.float()
+                ).norm() < 0.012 * ref.float().norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_generation_geometry_rounds_matmul_before_bias():
+    from morph.model.layers.embedding import _project_geometry
+
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 required")
+    # All radial terms at radius zero equal one. Each dot is halfway
+    # between adjacent BF16 values, so it rounds to one before the biases.
+    d = torch.zeros(64, device="cuda")
+    c = d.new_zeros(128)
+    w = d.new_zeros((64, 128), dtype=torch.bfloat16)
+    w[:, 0], w[:, 1] = 1, 1 / 256
+    b = torch.linspace(-0.01, 0.01, 64, device="cuda")
+    gamma, beta = d.new_ones(64), d.new_zeros(64)
+    edges = d.new_zeros((64, 32))
+    features, bias = _project_geometry(
+        d,
+        c,
+        c + 1,
+        w,
+        b,
+        gamma,
+        beta,
+        edges,
+        w.new_zeros((32, 64)),
+        b[:32],
+        w.new_ones((16, 32)),
+        1e-5,
+    )
+    expected = F.gelu(F.layer_norm(1 + b, (64,)))
+    torch.testing.assert_close(
+        features, expected.expand_as(features), rtol=1e-4, atol=1e-5
+    )
+    assert bias.shape == (65, 16)
+    torch.testing.assert_close(bias, bias[-1:].expand_as(bias), rtol=0, atol=0)
+
+
 def _pair_bias() -> PairBias:
     return PairBias(
         rbf_embedding=RBFEmbedding(
@@ -217,7 +327,7 @@ def test_flash_attention_dispatches_only_for_unbiased_attention(monkeypatch):
 
     monkeypatch.setattr(attention, "flash_attention_supported", lambda _: True)
     monkeypatch.setattr(attention, "flash_attn_varlen_qkvpacked_func", fake_flash)
-    monkeypatch.setattr(attention, "USE_FLASH_ATTN", True)
+    monkeypatch.setattr(attention, "flash_enabled", lambda: True)
     qkv = torch.randn(3, 3, 2, 8)
     lengths = torch.tensor([3])
     batch = torch.zeros(3, dtype=torch.long)
@@ -250,7 +360,7 @@ def test_flash_attention_is_guarded_on_cpu():
 )
 def test_flash_attention_matches_sdpa_forward_and_backward(monkeypatch):
     torch.manual_seed(2)
-    monkeypatch.setattr(attention, "USE_FLASH_ATTN", True)
+    monkeypatch.setattr(attention, "flash_enabled", lambda: True)
     device = torch.device("cuda")
     lengths = torch.tensor([3, 5, 2], device=device)
     batch = torch.arange(lengths.numel(), device=device).repeat_interleave(lengths)
@@ -509,3 +619,366 @@ def test_fused_normalized_packing_matches_native_attention(dtype):
         )
         actual = torch.compile(fused, fullgraph=True, dynamic=True)(qkv)
         torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.parametrize("bias_dtype", [None, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_packed_attention_forward_includes_finite_padded_keys(monkeypatch, bias_dtype):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires an Ada GPU")
+    from morph.model.layers.packed_attention import packed_attention_forward
+
+    torch.manual_seed(17)
+    lengths = torch.tensor([0, 1, 17, 32, 33, 48, 64], device="cuda")
+    offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+    batch = torch.arange(len(lengths), device="cuda").repeat_interleave(lengths)
+    valid = torch.arange(64, device="cuda")[None, :] < lengths[:, None]
+    slots = valid.flatten().nonzero().flatten()
+    qkv = torch.randn(batch.numel(), 3, 16, 32, dtype=torch.bfloat16, device="cuda")
+    norm = torch.nn.RMSNorm(32, eps=1e-6, device="cuda")
+    mask = valid.clone()
+    mask[:, 48:] = True
+    mask[2, :] = False
+    bias = None
+    if bias_dtype is not None:
+        bias = torch.randn(
+            len(lengths), 16, 64, 64, dtype=bias_dtype, device=qkv.device
+        )
+        bias[:, :, 0, :] = -torch.inf
+        bias = bias.transpose(-1, -2).contiguous().transpose(-1, -2)
+
+    def run():
+        return packed_self_attention(
+            qkv,
+            offsets,
+            64,
+            batch,
+            pair_bias=bias,
+            atom_mask=mask,
+            dense_slot=slots,
+            q_norm=norm,
+            k_norm=norm,
+        )
+
+    monkeypatch.setattr(attention, "_PACKED_FORWARD", None)
+    reference = run()
+    calls = []
+
+    def record(*args):
+        calls.append(True)
+        return packed_attention_forward(*args)
+
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+    monkeypatch.setattr(attention, "_PACKED_FORWARD", record)
+    output = run()
+    assert calls == [True]
+    torch.testing.assert_close(output, reference, atol=0.025, rtol=0.015)
+
+
+@torch.inference_mode()
+def test_canonical_padding_uses_short_rows_in_mixed_batches():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires an Ada GPU")
+    from morph.model.layers.packed_attention import packed_attention_forward
+
+    lengths = torch.tensor([0, 1, 32, 33, 64, 65, 81], device="cuda")
+    offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+    mask = torch.arange(81, device="cuda")[None, :] < lengths[:, None]
+    qkv = torch.randn(
+        int(lengths.sum()), 3, 16, 32, device="cuda", dtype=torch.bfloat16
+    )
+    w = torch.ones(32, device="cuda")
+    bias = torch.randn(len(lengths), 16, 81, 81, device="cuda", dtype=qkv.dtype)
+    bias.masked_fill_(~mask[:, None, None, :], -torch.inf)
+    scale = torch.linspace(-1, 1, 16, device="cuda", dtype=qkv.dtype)
+    args = (qkv, w, w, offsets, mask, bias, 1e-6, scale)
+    regular = packed_attention_forward(*args)
+    fast = packed_attention_forward(*args, canonical_padding=True)
+    torch.testing.assert_close(fast, regular, atol=0.015, rtol=0.015)
+
+
+@torch.inference_mode()
+def test_packed_attention_forward_compiled_tracks_changing_bias_strides(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires an Ada GPU")
+    from morph.model.layers.packed_attention import packed_attention_forward
+
+    norm = torch.nn.RMSNorm(32, eps=1e-6, device="cuda")
+
+    def run(qkv, offsets, batch, bias, valid, slots):
+        return packed_self_attention(
+            qkv,
+            offsets,
+            valid.shape[1],
+            batch,
+            pair_bias=bias,
+            atom_mask=valid,
+            dense_slot=slots,
+            q_norm=norm,
+            k_norm=norm,
+        )
+
+    torch.manual_seed(51)
+    cases = []
+    monkeypatch.setattr(attention, "_PACKED_FORWARD", None)
+    for n in (59, 32, 48, 65, 33, 97, 129):
+        lengths = torch.tensor([n, 19, 3, 25], device="cuda")
+        offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+        batch = torch.arange(4, device="cuda").repeat_interleave(lengths)
+        valid = torch.arange(n, device="cuda")[None, :] < lengths[:, None]
+        slots = valid.flatten().nonzero().flatten()
+        qkv = torch.randn(batch.numel(), 3, 16, 32, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(4, 16, n, n, device="cuda", dtype=qkv.dtype)
+        bias.masked_fill_(~valid[:, None, None, :], -torch.inf)
+        inputs = qkv, offsets, batch, bias, valid, slots
+        cases.append((inputs, run(*inputs)))
+
+    monkeypatch.setenv("MORPH_PERFORMANCE", "generation")
+    monkeypatch.setattr(attention, "_PACKED_FORWARD", packed_attention_forward)
+    compiled = torch.compile(run, dynamic=True)
+    for inputs, expected in cases:
+        torch.testing.assert_close(compiled(*inputs), expected, atol=0.025, rtol=0.015)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_packed_pair_squares_gradients(compiled):
+    from morph.model.layers.packed_attention import (
+        pack_pair_squares,
+        packed_attention_with_grad,
+    )
+
+    def run(x, q, k, lengths, offsets, mask, pairs, diagonal, scale):
+        values, starts = pack_pair_squares(
+            pairs, diagonal, lengths, mask.shape[1], x.shape[0]
+        )
+        return packed_attention_with_grad(
+            x, q, k, offsets, mask, values, 1e-6, scale, True, starts
+        )
+
+    kernel = torch.compile(run, fullgraph=True, dynamic=True) if compiled else run
+    torch.manual_seed(828)
+    for n in (47, 76):
+        sizes = [0, 1, 7, 32, 33, n]
+        lengths = torch.tensor(sizes, device="cuda")
+        offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+        mask = torch.arange(n, device="cuda")[None, :] < lengths[:, None]
+        x = torch.randn(
+            sum(sizes),
+            3,
+            16,
+            32,
+            device="cuda",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        q, k = [torch.randn(32, device="cuda", requires_grad=True) for _ in range(2)]
+        scale = (torch.arange(-8, 8, device="cuda", dtype=x.dtype) / 8).requires_grad_()
+        pairs = torch.randn(
+            sum(i * (i - 1) // 2 for i in sizes),
+            16,
+            device="cuda",
+            dtype=x.dtype,
+            requires_grad=True,
+        )
+        diagonal = torch.randn(1, 16, device="cuda", dtype=x.dtype, requires_grad=True)
+        bias = pairs.new_full((len(sizes), n, n, 16), -torch.inf)
+        first = 0
+        for g, count in enumerate(sizes):
+            i, j = torch.triu_indices(count, count, 1, device="cuda")
+            ids = torch.arange(count, device="cuda")
+            bias[g, ids, ids] = diagonal
+            bias[g, i, j] = bias[g, j, i] = pairs[first : first + i.numel()]
+            first += i.numel()
+        dense = bias.permute(0, 3, 1, 2).contiguous()
+        compressed = attention.PackedBias(
+            *pack_pair_squares(pairs, diagonal, lengths, n, len(x))
+        )
+        assert compressed.values.numel() == 16 * sum(s * s for s in sizes)
+        torch.testing.assert_close(compressed.padded(lengths, n), dense, rtol=0, atol=0)
+        reference = packed_attention_with_grad(
+            x, q, k, offsets, mask, dense, 1e-6, scale, True
+        )
+        actual = kernel(x, q, k, lengths, offsets, mask, pairs, diagonal, scale)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        grad = torch.randn_like(actual)
+        args = x, q, k, pairs, diagonal, scale
+        expected = torch.autograd.grad(reference, args, grad)
+        observed = torch.autograd.grad(actual, args, grad)
+        for idx, (got, want) in enumerate(zip(observed, expected, strict=True)):
+            # Parallel summation order of the shared diagonal differs.
+            if idx == 4:
+                assert (
+                    got.float() - want.float()
+                ).norm() < 0.015 * want.float().norm() + 1e-6
+            else:
+                torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("scaled", [False, True])
+def test_packed_training_skips_only_masked_padding(scaled):
+    from morph.model.layers.packed_attention import packed_attention_with_grad
+
+    torch.manual_seed(135)
+    lengths = torch.tensor([0, 1, 31, 32, 33, 64, 65, 81], device="cuda")
+    offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+    mask = torch.arange(81, device="cuda")[None, :] < lengths[:, None]
+    x = torch.randn(
+        int(lengths.sum()),
+        3,
+        16,
+        32,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    q, k = [torch.randn(32, device="cuda", requires_grad=True) for _ in range(2)]
+    bias = torch.randn(len(lengths), 16, 81, 81, device="cuda", dtype=x.dtype)
+    bias.masked_fill_(~mask[:, None, None, :], -torch.inf)
+    bias.requires_grad_()
+    inputs = (x, q, k, bias)
+    scale = None
+    if scaled:
+        scale = (torch.arange(-8, 8, device="cuda", dtype=x.dtype) / 8).requires_grad_()
+        inputs += (scale,)
+    args = x, q, k, offsets, mask, bias, 1e-6, scale
+    regular = packed_attention_with_grad(*args)
+    trimmed = packed_attention_with_grad(*args, canonical_padding=True)
+    torch.testing.assert_close(trimmed, regular, atol=0.02, rtol=0.02)
+    grad = torch.randn_like(regular)
+    expected = torch.autograd.grad(regular, inputs, grad)
+    actual = torch.autograd.grad(trimmed, inputs, grad)
+    for got, ref in zip(actual, expected, strict=True):
+        assert (got.float() - ref.float()).norm() <= 0.015 * ref.float().norm() + 1e-6
+    assert actual[3].masked_select(~mask[:, None, None, :]).count_nonzero() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n", [47, 76, 128])
+def test_packed_training_gradients(n):
+    from morph.model.layers.packed_attention import packed_attention_with_grad
+
+    torch.manual_seed(119)
+    lengths = [1, 0, 31, n]
+    start = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(
+        0, dtype=torch.int32
+    )
+    x = torch.randn(
+        sum(lengths), 3, 16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    qw, kw = [torch.randn(32, device="cuda").requires_grad_() for _ in range(2)]
+    mask = (
+        torch.arange(n, device="cuda")[None, :]
+        < torch.tensor(lengths, device="cuda")[:, None]
+    )
+    bias = torch.randn(len(lengths), 16, n, n, device="cuda")
+    bias.masked_fill_(~mask[:, None, None, :], -torch.inf)
+    bias[0, :, :, 1] = 0.0
+    bias[-1, :, 2, :] = -torch.inf
+    bias.requires_grad_()
+    q, k, v = x.float().unbind(1)
+
+    def pad(t):
+        return (
+            t.new_zeros(len(lengths), n, 16, 32)
+            .masked_scatter(mask[:, :, None, None], t.contiguous())
+            .transpose(1, 2)
+        )
+
+    ref = F.scaled_dot_product_attention(
+        pad(F.rms_norm(q, (32,), qw, 1e-6).bfloat16().float()),
+        pad(F.rms_norm(k, (32,), kw, 1e-6).bfloat16().float()),
+        pad(v),
+        attn_mask=bias,
+    ).transpose(1, 2)[mask]
+    out = packed_attention_with_grad(x, qw, kw, start, mask, bias, 1e-6)
+    torch.testing.assert_close(out.float(), ref, atol=0.022, rtol=0.018)
+    g = torch.randn_like(out)
+    inputs = (x, qw, kw, bias)
+    for a, b in zip(
+        torch.autograd.grad(out, inputs, g),
+        torch.autograd.grad(ref, inputs, g.float()),
+        strict=True,
+    ):
+        assert torch.isfinite(a).all()
+        assert (a.float() - b.float()).norm() / b.float().norm() < 0.013
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_scaled_packed_gradients(dtype, compiled):
+    from morph.model.layers.packed_attention import packed_attention_with_grad
+
+    torch.manual_seed(722)
+    kernel = packed_attention_with_grad
+    if compiled:
+        kernel = torch.compile(kernel, fullgraph=True, dynamic=True)
+    for n in (47, 76):
+        lengths = torch.tensor([0, 5, n], device="cuda")
+        offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+        mask = torch.arange(n, device="cuda")[None, :] < lengths[:, None]
+        x = torch.randn(
+            n + 5, 3, 16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        q, k = [torch.randn(32, device="cuda", requires_grad=True) for _ in range(2)]
+        scale = (torch.arange(-8, 8, device="cuda", dtype=dtype) / 8).requires_grad_()
+        bias = torch.randn(3, 16, n, n, device="cuda", dtype=dtype)
+        bias.masked_fill_(~mask[:, None, None, :], -torch.inf)
+        bias[-1, :, 2, :] = -torch.inf
+        bias[1, :, :, -1] = 0.25
+        bias.requires_grad_()
+        # Compare like-for-like. Inductor and eager PyTorch use different
+        # reduction trees for the two RMSNorm weight gradients.
+        expected = kernel(
+            x, q, k, offsets, mask, attention.scale_pair_bias(bias, scale), 1e-6
+        )
+        actual = kernel(x, q, k, offsets, mask, bias, 1e-6, scale)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        grad = torch.randn_like(actual)
+        inputs = x, q, k, bias, scale
+        got = torch.autograd.grad(actual, inputs, grad)
+        ref = torch.autograd.grad(expected, inputs, grad)
+        torch.testing.assert_close(got[:-1], ref[:-1], atol=0, rtol=0)
+        torch.testing.assert_close(got[-1], ref[-1], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_tiled_backward_matches_same_packed_bias(monkeypatch, compiled):
+    import morph.model.layers.packed_attention as packed
+
+    torch.manual_seed(232)
+    sizes = [0, 1, 7, 31, 32, 33, 47, 63, 64, 65, 76, 128]
+    lengths = torch.tensor(sizes, device="cuda")
+    offsets = F.pad(lengths.cumsum(0), (1, 0)).int()
+    starts = lengths.square().cumsum(0) - lengths.square()
+    mask = torch.arange(128, device="cuda")[None, :] < lengths[:, None]
+
+    def rand(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device="cuda", dtype=dtype, requires_grad=True)
+
+    x = rand(sum(sizes), 3, 16, 32)
+    q, k = [rand(32, dtype=torch.float32) for _ in range(2)]
+    bias = rand(16 * sum(n * n for n in sizes))
+    scale = (torch.arange(-8, 8, device="cuda", dtype=x.dtype) / 8).requires_grad_()
+    variables = x, q, k, bias, scale
+
+    def run(x, q, k, bias, scale):
+        return packed.packed_attention_with_grad(
+            x, q, k, offsets, mask, bias, 1e-6, scale, True, starts
+        )
+
+    monkeypatch.setattr(packed, "fast_training", lambda: False)
+    reference = run(*variables)
+    dy = torch.randn_like(reference)
+    expected = torch.autograd.grad(reference, variables, dy)
+    monkeypatch.setattr(packed, "fast_training", lambda: True)
+    kernel = torch.compile(run, fullgraph=True, dynamic=True) if compiled else run
+    actual = kernel(*variables)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for a, b in zip(torch.autograd.grad(actual, variables, dy), expected, strict=True):
+        # Head and scale reductions change order across warp and query tiles.
+        assert torch.isfinite(a).all()
+        assert (a.float() - b.float()).norm() < 5e-4 * b.float().norm() + 1e-6

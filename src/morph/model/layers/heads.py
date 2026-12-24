@@ -16,6 +16,15 @@ import torch.nn.functional as F
 from torch_geometric.utils import scatter
 
 from morph.model.layers.embedding import RBFEmbedding
+from morph.model.layers.kernels import fused_swiglu, swiglu_gate, training_swiglu
+from morph.model.layers.symmetric_edges import (
+    can_factor_projection,
+    can_reuse_rows,
+    fold_layer_norm,
+)
+from morph.performance import (
+    fast_training,
+)
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
@@ -81,10 +90,19 @@ class SwiGLUReadoutAdapter(nn.Module):
         nn.init.xavier_uniform_(self.gate_value.weight)
         nn.init.zeros_(self.gate_value.bias)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, features: torch.Tensor, *, node_rows: int | None = None
+    ) -> torch.Tensor:
         """Normalize features and apply a SiLU-gated readout adapter."""
-        gate, value = self.gate_value(self.norm(features)).chunk(2, dim=-1)
-        return F.silu(gate) * value
+        normalized = self.norm(features)
+        gated = (
+            fused_swiglu(normalized, self.gate_value, node_rows=node_rows)
+            if not self.training
+            else None
+        )
+        if gated is not None:
+            return gated
+        return swiglu_gate(self.gate_value(normalized))
 
 
 class MultiHeadModule(nn.Module):
@@ -202,32 +220,160 @@ class MultiHeadModule(nn.Module):
         self,
         h: torch.Tensor,
         batch: torch.Tensor | None,
-        edge_attr: torch.Tensor | None = None,
+        edge_attr: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
         full_to_triu: torch.Tensor | None = None,
+        *,
+        defer_edges: bool = False,
+        defer_charge: bool = False,
+        class_edges: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Apply configured node, graph, and edge prediction heads."""
-        sources: dict[str, torch.Tensor] = {"node": h}
+        sources = {"node": h}
         if self.has_graph_heads:
             sources["graph"] = self._graph_features(h, batch)
-        if self.has_edge_heads:
+        if self.has_edge_heads and not defer_edges:
             if edge_attr is None:
                 raise ValueError("edge_attr is required when edge heads are configured")
             sources["edge"] = edge_attr
 
+        class_pairs = None
+        sparse = class_edges is not None and self.independent_adapters
+        if sparse:
+            if full_to_triu is None or defer_edges:
+                raise ValueError("Sparse edge classification requires a pair layout")
+            if not isinstance(edge_attr, tuple):
+                class_pairs = full_to_triu[class_edges]
+        outputs = self._project(
+            sources, h.shape[0], class_pairs, defer_charge=defer_charge
+        )
+        if sparse:
+            # Keep the binary decisions in canonical pair order. Only the
+            # caller knows which directed rows it needs for the loss.
+            outputs["class_edges"] = class_edges
+            outputs["full_to_triu"] = full_to_triu
+        elif full_to_triu is not None and not defer_edges:
+            for name in self.edge_heads:
+                outputs[name] = outputs[name][full_to_triu]
+        return outputs
+
+    def bond_readout(self, decoder, full_to_triu, class_edges):
+        """Prepare shared normalization only for the standard decoder and heads."""
+        norm, act = decoder[2], decoder[3]
+        if not (
+            type(norm) is nn.LayerNorm
+            and norm.normalized_shape == (256,)
+            and can_reuse_rows(norm)
+            and norm.weight is not None
+            and norm.bias is not None
+            and norm.weight.dtype == norm.bias.dtype == torch.float32
+            and norm.weight.is_contiguous()
+            and norm.bias.is_contiguous()
+            and type(act) is nn.GELU
+            and act.approximate == "none"
+            and can_reuse_rows(act)
+        ):
+            return None
+        if not self.independent_adapters or set(self.edge_heads) != {
+            "do_sub_e_head",
+            "edge_type_head",
+        }:
+            return None
+        adapters = [
+            self.adapters[self.head_adapter_keys[k]]
+            for k in ("do_sub_e_head", "edge_type_head")
+        ]
+        if not all(
+            type(a) is SwiGLUReadoutAdapter
+            and can_reuse_rows(a)
+            and type(a.norm) is nn.RMSNorm
+            and can_reuse_rows(a.norm)
+            and a.norm.normalized_shape == (256,)
+            and a.norm.eps is not None
+            and a.norm.weight is not None
+            and a.norm.weight.dtype == torch.float32
+            and a.norm.weight.is_contiguous()
+            and type(a.gate_value) is nn.Linear
+            and can_reuse_rows(a.gate_value)
+            and a.gate_value.weight.dtype == torch.float32
+            for a in adapters
+        ):
+            return None
+        decision, classification = (a.norm for a in adapters)
+        if decision.eps != classification.eps:
+            return None
+        return (
+            decision.weight,
+            classification.weight,
+            full_to_triu[class_edges],
+            decision.eps,
+        )
+
+    def project_edges(self, features, node_rows):
+        """Project a subset of undirected edges, without expanding reverse edges."""
+        return self._project({"edge": features}, node_rows)
+
+    def project_one(self, name, features):
+        """Read a single classification or edit logit from its own adapter."""
+        adapter = self.adapters[self.head_adapter_keys[name]]
+        return self.heads[name](adapter(features))
+
+    def _project(self, sources, node_rows, class_pairs=None, *, defer_charge=False):
+        """Project the requested levels, sharing each readout adapter once."""
         adapter_cache: dict[str, torch.Tensor] = {}
         outputs: dict[str, torch.Tensor] = {}
         for name, projection in self.heads.items():
+            level = self.head_types[name]
+            if level not in sources or (defer_charge and name == "charge_head"):
+                continue
             adapter_key = self.head_adapter_keys[name]
+            if level == "edge" and isinstance(sources[level], tuple):
+                # The fused decoder supplied the two normalized inputs in
+                # decision order and sparse target order, respectively.
+                decisions, classes = sources[level]
+                values = classes if name == "edge_type_head" else decisions
+                gate = self.adapters[adapter_key].gate_value
+                if (
+                    fast_training()
+                    and name in ("do_sub_e_head", "edge_type_head")
+                    and self.training
+                ):
+                    score = training_swiglu(values, gate, projection, bond=True)
+                    if score is not None:
+                        outputs[name] = score
+                        continue
+                outputs[name] = projection(swiglu_gate(gate(values)))
+                continue
+            if name == "edge_type_head" and class_pairs is not None:
+                features = sources["edge"]
+                hidden = self.adapters[adapter_key](
+                    features.index_select(0, class_pairs)
+                )
+                outputs[name] = projection(hidden)
+                continue
             if adapter_key not in adapter_cache:
-                level = self.head_types[name]
-                adapter_cache[adapter_key] = self.adapters[adapter_key](sources[level])
+                adapter = self.adapters[adapter_key]
+                if (
+                    level == "edge"
+                    and type(adapter) is SwiGLUReadoutAdapter
+                    and sources[level].is_cuda
+                    and "forward" not in adapter.__dict__
+                    and not adapter._forward_pre_hooks
+                    and not adapter._forward_hooks
+                    and not nn.modules.module._global_forward_pre_hooks
+                    and not nn.modules.module._global_forward_hooks
+                    and torch.compiler.is_compiling()
+                    and not self.training
+                ):
+                    adapter_cache[adapter_key] = adapter(
+                        sources[level], node_rows=node_rows
+                    )
+                else:
+                    adapter_cache[adapter_key] = adapter(sources[level])
             outputs[name] = projection(adapter_cache[adapter_key])
 
         for name in self.rate_heads:
-            outputs[name] = F.softplus(outputs[name])
-        if full_to_triu is not None:
-            for name in self.edge_heads:
-                outputs[name] = outputs[name][full_to_triu]
+            if name in outputs:
+                outputs[name] = F.softplus(outputs[name])
         return outputs
 
 
@@ -535,18 +681,100 @@ class InsertionEdgeHead(nn.Module):
 
         src_features = self._inserted_endpoint_features(h, x, spawn_src_idx, src)
         dst_features = self._inserted_endpoint_features(h, x, spawn_dst_idx, dst)
+        return self._pair_logits(src_features, dst_features, src.x, dst.x)
+
+    def indexed_pairs(self, h, x, spawn, inserted, src, dst):
+        """Encode each future endpoint once for all its supervised pairs."""
+        features = self._inserted_endpoint_features(h, x, spawn, inserted)
+        return self._pair_logits(
+            features[src], features[dst], inserted.x[src], inserted.x[dst]
+        )
+
+    def _pair_logits(self, src_features, dst_features, src_x, dst_x):
         scale = math.sqrt(0.5)
         pair = torch.cat(
             [
                 scale * (src_features + dst_features),
                 scale * (src_features - dst_features).abs(),
                 self.rbf_embedding(
-                    (src.x.detach() - dst.x.detach()).norm(dim=-1).clamp_min(1e-6)
+                    (src_x.detach() - dst_x.detach()).norm(dim=-1).clamp_min(1e-6)
                 ),
             ],
             dim=-1,
         )
         return self.inserted_pair_decoder(pair)
+
+    def _factored_logits(self, h, x, atom_types, spawn, existing, ins, local):
+        """Project each insertion and existing node once, retaining joint LayerNorm."""
+        norm, linear = self.edge_mlp[0], self.edge_mlp[1]
+        weight, offset = fold_layer_norm(norm, linear)
+        point = ins.x.detach()
+        origin = (point - x[spawn]).norm(dim=-1).clamp_min(1e-6)
+        length = (point[local] - x[existing]).norm(dim=-1).clamp_min(1e-6)
+        radial = self.rbf_embedding(torch.cat((origin, length)))
+        origin_rbf, pair = radial.split((spawn.numel(), existing.numel()))
+        # Column order in the checkpoint follows _prepare_edge_features.
+        hidden = self.hidden_dim
+        radial_width = pair.shape[1]
+        src, dst, distance, atom, pair_weight, attrs = weight.split(
+            (
+                hidden,
+                hidden,
+                radial_width,
+                self.n_atom_types,
+                radial_width,
+                self.n_atom_types + self.n_charge_types,
+            ),
+            dim=1,
+        )
+        left = torch.cat(
+            (
+                h[spawn],
+                origin_rbf,
+                F.one_hot(ins.a.long(), self.n_atom_types).to(h.dtype),
+                F.one_hot(ins.c.long(), self.n_charge_types).to(h.dtype),
+            ),
+            dim=1,
+        )
+        right = torch.cat(
+            (
+                h,
+                F.one_hot(atom_types.long(), self.n_atom_types).to(h.dtype),
+            ),
+            dim=1,
+        )
+        # Combine block variances around the common mean. All reductions stay
+        # in the parameter dtype even when the projection uses BF16.
+        left_var, left_mean = torch.var_mean(
+            left.to(weight.dtype), dim=1, correction=0, keepdim=True
+        )
+        right_var, right_mean = torch.var_mean(
+            right.to(weight.dtype), dim=1, correction=0, keepdim=True
+        )
+        pair_var, pair_mean = torch.var_mean(
+            pair.to(weight.dtype), dim=1, correction=0, keepdim=True
+        )
+        left_mu, right_mu = left_mean[local], right_mean[existing]
+        mean = (
+            left_mu * left.shape[1]
+            + right_mu * right.shape[1]
+            + pair_mean * radial_width
+        ) / linear.in_features
+        var = (
+            (left_var[local] + (left_mu - mean).square()) * left.shape[1]
+            + (right_var[existing] + (right_mu - mean).square()) * right.shape[1]
+            + (pair_var + (pair_mean - mean).square()) * radial_width
+        ) / linear.in_features
+        left_out = F.linear(left, torch.cat((src, distance, attrs), dim=1))
+        right_out = F.linear(right, torch.cat((dst, atom), dim=1))
+        pair_out = F.linear(pair, pair_weight)
+        projected = (
+            left_out.to(weight.dtype)[local]
+            + right_out.to(weight.dtype)[existing]
+            + pair_out.to(weight.dtype)
+        )
+        result = (projected * (var + norm.eps).rsqrt() + offset).to(pair_out.dtype)
+        return self.edge_mlp[3](self.edge_mlp[2](result))
 
     def _prepare_edge_features(
         self,
@@ -614,13 +842,54 @@ class InsertionEdgeHead(nn.Module):
         spawn_node_idx: torch.Tensor,
         existing_node_idx: torch.Tensor,
         ins: InsertedAtoms,
+        *,
+        insertion_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict bond logits from future atoms to existing atoms."""
         if spawn_node_idx.numel() == 0:
             return torch.empty((0, self.n_edge_types), device=h.device, dtype=h.dtype)
 
+        return self._existing_logits(
+            h,
+            x,
+            node_atom_types,
+            spawn_node_idx,
+            existing_node_idx,
+            ins,
+            insertion_index,
+        )
+
+    def _existing_logits(
+        self,
+        h,
+        x,
+        node_atom_types,
+        spawn_node_idx,
+        existing_node_idx,
+        ins,
+        insertion_index,
+    ):
         # Use fixed insertion attributes to decouple edge prediction from GMM sampling.
         x_detached = x.detach()
+        if (
+            fast_training()
+            and insertion_index is not None
+            and not self._rbf_has_dropout
+            and type(self) is InsertionEdgeHead
+            and type(self.rbf_embedding) is RBFEmbedding
+            and "_prepare_edge_features" not in self.__dict__
+            and all(can_reuse_rows(layer) for layer in self.rbf_embedding.modules())
+            and can_factor_projection(self.edge_mlp)
+        ):
+            return self._factored_logits(
+                h,
+                x_detached,
+                node_atom_types,
+                spawn_node_idx,
+                existing_node_idx,
+                ins,
+                insertion_index,
+            )
         edge_features = self._prepare_edge_features(
             h_spawn=h[spawn_node_idx],
             h_existing=h[existing_node_idx],
@@ -630,11 +899,10 @@ class InsertionEdgeHead(nn.Module):
             ins_pos=ins.x.detach(),
             ins_a=ins.a,
             ins_c=ins.c,
+            insertion_index=insertion_index,
         )
 
-        edge_logits = self.edge_mlp(edge_features)
-
-        return edge_logits
+        return self.edge_mlp(edge_features)
 
     @staticmethod
     def _insertion_edge_pairs(
@@ -706,21 +974,22 @@ class InsertionEdgeHead(nn.Module):
             insertion_indices, batch, node_counts
         )
 
-        # Compute insertion-constant features once rather than once for every
-        # candidate existing endpoint.
-        x_detached = x.detach()
-        edge_features = self._prepare_edge_features(
-            h_spawn=h[insertion_indices],
-            h_existing=h[existing_idx],
-            spawn_pos=x_detached[insertion_indices],
-            existing_pos=x_detached[existing_idx],
-            existing_atom_idx=node_atom_types[existing_idx],
-            ins_pos=ins.x.detach(),
-            ins_a=ins.a,
-            ins_c=ins.c,
+        # Call the compiled head for indexed inference as well as training.
+        # Keep the original helper for custom heads and legacy hook behavior.
+        predict = (
+            self
+            if fast_training() and type(self) is InsertionEdgeHead
+            else self._existing_logits
+        )
+        edge_logits = predict(
+            h,
+            x,
+            node_atom_types,
+            insertion_indices,
+            existing_idx,
+            ins,
             insertion_index=local,
         )
-        edge_logits = self.edge_mlp(edge_features)
 
         return spawn_idx, existing_idx, edge_logits
 
@@ -732,19 +1001,43 @@ class InsertionEdgePredictorMixin:
     insertion_head: nn.Module
     ins_edge_head: InsertionEdgeHead
 
+    def compile(self, *args, **kwargs):
+        """Compile indexed insertion bonds, which run outside the backbone."""
+        super().compile(*args, **kwargs)
+        if fast_training() and type(self.ins_edge_head) is InsertionEdgeHead:
+            self.ins_edge_head.compile(*args, **kwargs)
+
     def _assemble_outputs(
         self,
         h: torch.Tensor,
         x_out: torch.Tensor,
-        e_out_triu: torch.Tensor,
-        full_to_triu: torch.Tensor,
+        e_out_triu: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+        full_to_triu: torch.Tensor | None,
         x: torch.Tensor,
         batch: torch.Tensor,
         edge_index_tuple: tuple[torch.Tensor, torch.Tensor],
+        *,
+        class_edges: torch.Tensor | None = None,
+        defer_insertions: bool = False,
+        defer_charge: bool = False,
+        insertion_rows: torch.Tensor | None = None,
     ) -> dict[str, object]:
-        out_dict = self.heads(h, batch, e_out_triu, full_to_triu=full_to_triu)
+        if e_out_triu is None:
+            out_dict = self.heads(h, batch, defer_edges=True, defer_charge=defer_charge)
+        else:
+            out_dict = self.heads(
+                h, batch, e_out_triu, full_to_triu=full_to_triu, class_edges=class_edges
+            )
         out_dict["pos_head"] = x_out
-        out_dict["insertion_head"] = self.insertion_head(h, x, edge_index_tuple)
+        if defer_insertions:
+            out_dict["insertion_head"] = {}
+        elif insertion_rows is not None:
+            out_dict["insertion_head"] = self.insertion_head(
+                h[insertion_rows], x[insertion_rows], edge_index_tuple
+            )
+            out_dict["insertion_rows"] = insertion_rows
+        else:
+            out_dict["insertion_head"] = self.insertion_head(h, x, edge_index_tuple)
         out_dict["h_latent"] = h
         return out_dict
 

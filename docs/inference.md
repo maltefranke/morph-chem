@@ -133,6 +133,9 @@ morph generate --weights-dir assets/model_ckpts/chembl3d/implicit_h \
 | Sampling | Defaults: `--steps 100`, `--seed 42`, eager execution. `--device auto` chooses CUDA or CPU; `--device cpu` works on CPU workers. |
 | `--batch` | Total attempts, including failures. |
 | `--batch-size` | Concurrent molecules; default at most 32. Priors are lazy; completed batches write immediately. |
+| `--performance` | Select `fast`, `reference` or `off` for this model. |
+| `--compile` / `--no-compile` | Override the compilation default. Reference mode always runs eagerly. |
+| `--precision` | Select `32-true` or `bf16-mixed` for prediction. Omitting the flag uses the bundle or generation preset precision. Mixed precision can change individual samples at a fixed seed. |
 | `--output` | Default `eval_outputs/denovo.sdf`; valid molecules only, coordinates in Å. Terminal metrics count all attempts. Only SMILES accumulate for exact uniqueness. |
 | `--offline` | Use previously fetched catalog/assets in the same cache. Direct local bundles need neither authentication nor catalog. |
 | `--save-trajs` | Write `<output>_trajs/batch-000000.pt`, etc. Each contains `trajectories`, `is_valid`, zero-based `start_index`. A nonempty directory is rejected; choose a new output name. |
@@ -167,6 +170,15 @@ Python defaults: CPU, `steps=100`, `use_ema=True`. Loading strictly checks the s
 network including buffers; missing EMA never silently falls back to current weights.
 Use training entry points for fine-tuning.
 
+For bulk GPU generation use `morph generate --performance fast` or pass
+`performance="fast"` to `load_pretrained`. The [preset](performance.md#performance-presets) requests compilation
+and BF16 on supported CUDA devices. Use `MORPH_PERFORMANCE=reference` for
+eager execution at the bundle's precision or pass `--precision 32-true`
+to request FP32. Fast generation changes the random draws for eligible
+final-state sampling. Use the reference mode for the earlier draw order.
+You can also pass `compile_model=True` and `precision="bf16-mixed"` to
+`load_pretrained`. Reuse the returned model across generation calls.
+
 ### Stream large runs
 
 `generate()` retains all results. `generate_to(on_batch, ...)` passes CPU trajectories
@@ -190,6 +202,13 @@ attempted = model.generate_to(save_batch, n_mols=10_000, batch_size=16, seed=42)
 
 Fix seed **and batch size** for comparisons. Lazy priors use a separate CPU random
 stream; identical seeds do not reproduce the earlier eager sampler's draw order.
+
+For multi-batch CUDA generation, fast mode prepares the next input batch
+while CPU workers validate the preceding batch. Callbacks run in order
+on the caller's thread and can lag sampling by one batch. Use
+`MORPH_VALIDATION_WORKERS` to adjust the default of four workers or
+set it to zero for synchronous validation. Guard the Python entry point
+with `if __name__ == "__main__":` for worker startup.
 
 ## Add GEOM, QM9 or another model
 
@@ -288,6 +307,6 @@ and frozen runtimes remain in the release; see [training bundles](reproducibilit
 
 Advanced `morph.inference.generate` APIs `build_sampling_module(overrides, checkpoint)`
 and `generate_denovo(checkpoint, overrides, ...)` compose local Hydra configs and obey
-`MORPH_COMPILE`. The pretrained loader starts eager; `model.module.compile()` opts in.
+`MORPH_COMPILE`. The pretrained loader starts eager by default. The CUDA generation preset enables compilation.
 See Hugging Face's [cache/download guide](https://huggingface.co/docs/huggingface_hub/en/guides/download)
 and [authentication guide](https://huggingface.co/docs/huggingface_hub/en/guides/cli).

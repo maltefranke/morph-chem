@@ -5,6 +5,7 @@ from morph.model.layers.gmm import get_typed_gmm_components
 from morph.utils.graph_math import (
     unsorted_segment_mean,
     unsorted_segment_mean_and_count,
+    use_static_losses,
 )
 
 
@@ -294,34 +295,28 @@ def class_loss(
         ins_e : class_loss is applied to all edges between ins & non-del nodes.
         ins_e_ii: class_loss is applied to all edges between ins & ins nodes.
     """
-    # 1. Compute CE ONLY on the nodes that need modification. Indexing with a
-    # boolean mask runs an internal ``nonzero`` -- a device sync with a
-    # data-dependent output size -- so derive the index ONCE and reuse it for
-    # every gather instead of re-deriving it per tensor (class_pred / target /
-    # batch). No empty-mask branch is needed: cross_entropy over an empty
-    # selection returns an empty tensor and unsorted_segment_mean over it returns
-    # zeros (count is clamped to >=1), so the loss is naturally 0 -- without the
-    # host sync a Python-side ``do_action_mask.any()`` would force every call.
-    idx = do_action_mask.nonzero(as_tuple=True)[0]
-    masked_loss = F.cross_entropy(
-        class_pred[idx],
-        class_target[idx],
+    if use_static_losses():
+        # The sparse edge head has already selected substitution rows. Keep
+        # the remaining masks on device and ignore invalid target indices.
+        mask = do_action_mask
+        class_pred = class_pred.masked_fill(~mask[:, None], 0)
+        class_target = class_target.masked_fill(~mask, -100)
+    else:
+        idx = do_action_mask.nonzero(as_tuple=True)[0]
+        class_pred, class_target, batch = class_pred[idx], class_target[idx], batch[idx]
+        mask = None
+    losses = F.cross_entropy(
+        class_pred,
+        class_target,
         weight=class_weights,
         reduction="none",
+        ignore_index=-100,
     )
-
-    # 2. Pool the masked losses per graph.
     cls_loss, supervised_count = unsorted_segment_mean_and_count(
-        masked_loss.view(-1, 1), batch[idx], num_graphs
+        losses.view(-1, 1), batch, num_graphs, mask=mask
     )
-
-    # 3. Keep class_pred in the autograd graph unconditionally: DDP rejects
-    # parameters with grad=None after backward. For a non-empty mask the gathered
-    # CE already does this; the ``+ 0.0 * class_pred.sum()`` term also covers the
-    # empty-mask case (zero gradient, populated) without a data-dependent branch.
+    # An empty gather or an entirely ignored batch must still populate DDP grads.
     cls_loss = cls_loss + zero_dependency(class_pred)
-
-    # 4. Determine which graphs had modifications.
     batch_has_modified = supervised_count > 0
 
     return reduce_loss(cls_loss, reduction), batch_has_modified

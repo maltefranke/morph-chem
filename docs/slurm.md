@@ -72,6 +72,12 @@ sbatch train.slurm
 # sbatch --account=YOUR_ACCOUNT --partition=YOUR_GPU_PARTITION train.slurm
 ```
 
+To select a [performance mode](performance.md#performance-presets) for one
+job, submit with `MORPH_PERFORMANCE=fast sbatch train.slurm` or
+`MORPH_PERFORMANCE=reference sbatch train.slurm`. The job must inherit the
+submit environment. If your site clears it, set the variable in the job
+script after `source .env` and before `torchrun`.
+
 - Match `--gpus-per-node`, `--nproc_per_node`, and `trainer.trainer.devices`.
   For one GPU, set all three to `1`; keep `--ntasks=1` for this launcher pattern.
   Sites using GRES syntax can replace `--gpus-per-node=2` with `--gres=gpu:2`

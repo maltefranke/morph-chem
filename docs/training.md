@@ -86,10 +86,47 @@ to avoid constructing a W&B logger.
 | Integration | `integrator.integrator.exact_schedule_integration=true`: exact categorical hazard integral per step; coordinates still use Euler velocity updates. |
 
 Original run paths, GPU counts, and durations are in [training bundles](reproducibility.md).
+
+To require one NVIDIA GPU, use `trainer=cuda trainer.trainer.devices=1`.
+Lightning will stop if CUDA is unavailable. The trainer selects the device.
+`MORPH_NATIVE` selects which optional C++ and CUDA extensions to load.
+For compiled training with the [optimized bond decoder and attention](performance.md#faster-supervised-bond-prediction-and-attention),
+use `fast`. Switch to `reference` for eager PyTorch with the same checkpoint.
+The model and optimizers run on the GPU in both modes.
+
+```bash
+python run.py performance=fast trainer=cuda trainer.trainer.devices=1 \
+  trainer.trainer.strategy=auto trainer.trainer.precision=bf16-mixed \
+  ++trainer.trainer.enable_progress_bar=false
+```
+
+The last override avoids a per-update wait for the loss value on headless
+jobs. Omit it to keep the progress bar. Logging and callbacks still receive
+the training loss.
+
+Fast training tries the C++ data workers and CUDA operators automatically.
+A missing compiler triggers a warning and a PyTorch fallback. It disables deterministic algorithms by default. See the
+[preset controls](performance.md#performance-presets) for overrides.
+`MORPH_NATIVE=cpu` loads only the C++ workers. `MORPH_NATIVE=0` disables
+the extension. Both overrides leave training on the GPU.
+For TFPO, use `rl.device=cuda`.
+
 Choose resources through command-line overrides such as `trainer.trainer.devices=2`,
 `data.datamodule.batch_size.train=64`, and `data.datamodule.num_workers.train=4`;
 presets describe datasets and tasks rather than a particular GPU model.
 See [Slurm](slurm.md) for a complete launch example.
+
+### Compact dataset caches
+
+Existing LMDB caches remain readable. To copy a trusted GEOM, ChEMBL3D or
+CrossDocked cache into the compact format, pass the dataset root containing
+`processed/` and a new destination to [the converter](../scripts/compact_lmdb.py).
+
+```bash
+python scripts/compact_lmdb.py /path/to/dataset /path/to/compact-dataset
+```
+
+Point your data configuration at the new root. The original cache stays intact.
 
 ### Training validation metrics
 

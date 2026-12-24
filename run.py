@@ -8,24 +8,18 @@ from omegaconf import DictConfig, OmegaConf
 from pytorch_lightning.callbacks import LearningRateMonitor
 from rdkit import Chem
 
-import morph.config  # noqa: F401  (import registers OmegaConf resolvers)
-from morph.dataset.core.representation import (
-    Representation,
-    validate_representation,
-)
-from morph.model.build import (
-    build_model_metrics,
-    build_model_module,
-    prepare_model_data,
-)
+from morph.config import trainer_workload
+from morph.performance import performance_mode, report_performance
 from morph.utils.run_config import (
     ManualAccumulationWandbLogger,
     bootstrap_run_id,
     build_callbacks,
     build_trainer,
+    compiler_settings,
     configure_manual_gradient_accumulation,
     configure_runtime,
     gather_rank_outputs,
+    runtime_scope,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +28,26 @@ if TYPE_CHECKING:
 
 def setup(cfg: DictConfig, extra_callbacks=None):
     """Prepare data, construct the model, and attach training infrastructure."""
+    with (
+        performance_mode(
+            cfg.get("performance"), workload=trainer_workload(cfg.trainer.do_train)
+        ),
+        runtime_scope(),
+    ):
+        return _setup(cfg, extra_callbacks)
+
+
+def _setup(cfg, extra_callbacks):
+    from morph.dataset.core.representation import (  # noqa: PLC0415
+        Representation,
+        validate_representation,
+    )
+    from morph.model.build import (  # noqa: PLC0415
+        build_model_metrics,
+        build_model_module,
+        prepare_model_data,
+    )
+
     configure_runtime(seed=int(cfg.get("seed", 42)), diagnostics=True)
     OmegaConf.set_struct(cfg, False)
 
@@ -147,6 +161,13 @@ def setup(cfg: DictConfig, extra_callbacks=None):
         callbacks=callbacks,
         **trainer_kwargs,
     )
+    report_performance(
+        device=trainer.strategy.root_device,
+        precision=trainer.precision,
+        compiled=module.is_compiled,
+        deterministic=trainer_kwargs.get("deterministic"),
+        muon=OmegaConf.select(cfg, "model.module.optimizer_config.optimizer.execution"),
+    )
 
     return module, datamodule, trainer
 
@@ -225,9 +246,19 @@ def predict(module, datamodule, trainer, ckpt_path=None):
     version_base="1.1",
 )
 def main(cfg: omegaconf.DictConfig):
-    ckpt_path = cfg.trainer.checkpoint_path
+    with (
+        performance_mode(
+            cfg.get("performance"), workload=trainer_workload(cfg.trainer.do_train)
+        ),
+        runtime_scope(),
+    ):
+        module, datamodule, trainer = _setup(cfg, None)
+        with compiler_settings(module):
+            _run(cfg, module, datamodule, trainer)
 
-    module, datamodule, trainer = setup(cfg)
+
+def _run(cfg, module, datamodule, trainer):
+    ckpt_path = cfg.trainer.checkpoint_path
 
     if cfg.trainer.do_train:
         train(module, datamodule, trainer, ckpt_path)

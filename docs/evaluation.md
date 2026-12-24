@@ -159,6 +159,7 @@ prepare_receptor4.py -h
 | Native tools | QuickVina 2.1.0, MGLTools 1.5.7, pinned in `pyproject.toml` `[tool.morph.crossdocked]`. Pip/uv alone cannot install them. |
 | Installation | Linux x86_64; checksum-verified micromamba installs under `.venv/crossdocked/`. Bundled Python 2 stays isolated. Wrappers `qvina2`/`prepare_receptor4.py` in `.venv/bin`; no conda activation. URLs/checksums/startup checks in `.venv/crossdocked/installed.json`. |
 | Existing extra | After `uv sync --locked --extra crossdocked`, run `.venv/bin/python scripts/install_crossdocked_tools.py`. Re-running verifies installation; `setup_env.sh --inexact` preserves other installed extras. |
+| Pocket scoring environment | For pocket RL and Vina, install the [optional Python 3.11 scoring environment](../src/morph/scoring/README.md#inputs-and-environment). |
 
 Run docking after sampling:
 
@@ -239,6 +240,12 @@ uv run --no-sync python scripts/evaluate_scaffold_pocket.py \
   --output-dir eval_outputs/pocket_diffdec
 ```
 
+For both this command and `morph.rl.pocket_evaluation`, use
+[`MORPH_PERFORMANCE=fast`](performance.md#conditional-generation) for
+compiled generation on CUDA and mixed BF16 where supported. Use
+`MORPH_PERFORMANCE=reference` for eager FP32. The evaluators record the
+preset, precision and compilation settings alongside the results.
+
 - Generate **100 attempts per published instance**, including repeated scaffold/pocket cases.
   Every UUID must map uniquely to a compatible test ligand/protein. Mapping checks absolute
   scaffold coordinates, atomic numbers, and pocket coordinates; unmatched/ambiguous/incompatible
@@ -295,3 +302,117 @@ identical model inputs or bond perception.
 Regression coverage: upstream golden scores, empty fields, duplicates, stereo,
 unsanitized validity, atom mapping, and 100-attempt CPU checkpoint sampling.
 Training's stricter validity and Morgan diversity remain separate definitions.
+
+## Pocket de novo: CrossDocked 100-pocket protocol
+
+For the workflow and commands, start with the [RL README](../src/morph/rl/README.md)
+and [scoring README](../src/morph/scoring/README.md).
+
+This path runs the 100-pocket CrossDocked de novo benchmark from a portable
+model bundle. It uses AutoDock Vina 1.2.7, PDB2PQR AMBER + AutoDockTools for receptors,
+and Meeko for ligands. It is separate from the QuickVina scaffold evaluator.
+
+Follow the [scoring setup](../src/morph/scoring/README.md#inputs-and-environment).
+Set `rl.reward.python` or the scoring CLI's `--python` to select another compatible environment.
+Persistent CPU workers exchange RDKit molecules with **double-precision conformers**;
+the default RDKit binary encoding loses precision and changes some Vina Min values.
+
+The data staging command verifies the test archive and official split against
+pinned SHA256 values, checks the processed cache's pocket and ligand filenames
+against the official split, exports all 100 centered pocket prompts with receptor
+origins, and stages the 100 receptor PDBQTs. No previously saved scores are
+required. Receptors are prepared freshly in the scoring environment. The optional
+`--reference-checkout <path>` copies prepared receptors from another checkout of
+this project and adds a byte-identity provenance check against its raw pairs,
+which is otherwise reported as skipped; fresh preparation reproduces those cached
+PDBQTs byte-for-byte, so the flag only adds provenance. Downloads are the
+`data/test_set.zip` and `data/split_by_name.pt` files in the
+[NucleusDiff authors' mirror](https://huggingface.co/LiangYan3612/NucleusDiff/tree/main/data).
+Place them under `data/crossdocked_benchmark/downloads/` before staging:
+
+```bash
+python -m morph.scoring.data \
+  --processed /path/to/processed/crossdocked \
+  --python .venv-scoring/bin/python
+```
+
+`--processed` is the CrossDocked test cache built by
+[`scripts/preprocess_pocket.py`](../src/morph/dataset/conditional/pocket/README.md),
+which downloads the raw sources when they are absent: roughly 9.7 GB from the
+upstream Google Drive release, then a few hours of preprocessing on about 16
+CPUs, so plan it as a one-off batch job. Unlike the benchmark archive above,
+that download is not checksum-verified. Staging requires it or
+`--prompts`, because the prompt source supplies both the pocket geometry and
+each receptor origin. Scoring reads the origin from the manifest rather than the
+prompt files, so every command below needs staging to have completed once.
+
+Pocket prompts come from that processed cache. `--prompts <dir>` reads a
+directory of `NNN.npz` files instead, so a checkout without the cache can stage
+the benchmark from an existing export. Supply one of these inputs. `--prompts`
+skips the cross-check of pocket and ligand filenames against the cache, so its
+files must already follow the official split order:
+
+```bash
+python -m morph.scoring.data \
+  --prompts /path/to/pocket_prompts \
+  --python .venv-scoring/bin/python
+python -m morph.scoring.validate \
+  --python .venv-scoring/bin/python --fresh --workers 4 \
+  --output outputs/pocket_reference
+```
+
+Validation requires all selected pockets to score; missing pockets never silently
+leave the denominator. The 100-reference target is Vina Score **-6.35034**, Vina
+Min **-6.69365**, and **95% PB-valid**. Fresh preparation reproduced all 100 old
+PDBQT files byte-for-byte. All individual Score/Min values matched the saved CSV.
+
+Sample the **base** model first, then score its saved poses independently:
+
+```bash
+python -m morph.rl.pocket_evaluation --bundle path/to/pocket-bundle --output outputs/pocket_base
+python -m morph.scoring.evaluate --samples outputs/pocket_base \
+  --python .venv-scoring/bin/python --workers 8
+```
+
+The default is 100 attempts on each of the 100 test pockets, seed 42, 100
+integration steps and maximum 80 heavy atoms. Use `--ids 0 8 21` for a pilot.
+Choose a fresh output directory when [switching modes](performance.md#conditional-generation).
+`--resume` checks that existing samples use the same preset, precision
+and compilation settings. Earlier exports without these fields can resume
+with the original unset or `off` setting.
+All attempts are retained as raw graphs and binary molecules; SDFs are a readable
+export. There is no rejection sampling. Reports include per-pocket means, named
+macro and pooled aggregates, and explicit validity/scoring denominators.
+
+Vina Score uses the generated pose without relaxation; Min optimizes a separate
+Vina-owned copy. Evaluation boxes use each pose's extent plus 5 Å. All scores
+use full receptors, while the generator sees the 10 Å carve with the bundle's
+nearest-512-atom limit. PB-valid evaluates the original pose and excludes the
+internal-energy check. `--internal-energy` computes that expensive extra check
+separately in the per-molecule results. Global Vina Dock and PoseCheck strain
+are not part of this port yet.
+
+For the paper's fixed-pocket rank reward:
+
+```bash
+python -m morph.rl.run_tfpo --config-name rl/tfpo_pocket_vina \
+  rl.pocket.id=8 hydra.run.dir=outputs/pocket_008_rl
+python -m morph.rl.pocket_evaluation --ids 8 \
+  --checkpoint outputs/pocket_008_rl/tfpo.pt --output outputs/pocket_008_rl_eval
+```
+
+The recipe runs 250 updates, group/batch 32, one update pass, learning rate
+3e-6, exploration/insertion sigma 0.01 and KL coefficient zero. The reward uses
+cached 30 Å maps and the geometry gate, Gaussian ranks, capped QED/SA and
+weights. SA rounding and **RDKFingerprint** diversity follow the benchmark
+definition; the paper's separate ECFP wording does not match the code.
+Use the final checkpoint: mean rank reward is not an affinity-selection metric.
+
+The model's 12-element vocabulary stays unchanged. Meeko cannot
+prepare selenium-containing ligands; these remain in attempted-sample counts
+and take the reward's scoring-failure treatment. Missing/NaN geometry measurements
+fail the gate, and diversity/ranking stay within each TFPO group. These explicit
+edge-case rules cover previously unhandled failure paths without changing the
+validated finite-input reward. Regression tests compare a captured reference
+reward result and exercise the
+real Vina worker when `MORPH_SCORING_PYTHON` is set.

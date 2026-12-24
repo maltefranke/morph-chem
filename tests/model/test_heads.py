@@ -1,8 +1,10 @@
 """Heads regression tests."""
 
+import pytest
 import torch
 from omegaconf import OmegaConf
 
+import morph.model.layers.heads as heads_module
 from morph.dataset.core.insertion_data import InsertedAtoms, insertion_pair_indices
 from morph.model.layers.heads import (
     GMMInsertionHead,
@@ -91,7 +93,11 @@ def test_inserted_pairs_handle_empty_graph_ids_without_python_loops():
     assert spawn_dst.tolist() == [5, 9, 12, 12]
 
 
-def test_insertion_edge_inference_reuses_spawn_features_without_changing_logits():
+@pytest.mark.parametrize("factor", [False, True])
+def test_insertion_edge_inference_reuses_spawn_features_without_changing_logits(
+    monkeypatch, factor
+):
+    monkeypatch.setattr(heads_module, "fast_training", lambda: factor)
     head = InsertionEdgeHead(
         hidden_dim=12,
         readout_dim=10,
@@ -133,6 +139,13 @@ def test_insertion_edge_inference_reuses_spawn_features_without_changing_logits(
     torch.testing.assert_close(spawn, expected_spawn)
     torch.testing.assert_close(existing, expected_existing)
     torch.testing.assert_close(logits, expected_logits)
+
+    seen = []
+    with head.edge_mlp[0].register_forward_hook(lambda *args: seen.append(True)):
+        head.predict_inserted_to_existing(
+            h, x, atom_types, batch, insertion_indices, node_counts, ins
+        )
+    assert seen == [True]
 
 
 def test_empty_insertion_edge_logits_follow_model_dtype():

@@ -21,6 +21,7 @@ from morph.dataset.core.representation import Capabilities
 from morph.dataset.core.source import molecular_source_identity
 from morph.dataset.core.tokenized_decode import TokenizedDecodeMixin, _lookup_tokens
 from morph.dataset.core.vocab import Vocab
+from morph.native import cpu_enabled
 
 LOGGER = logging.getLogger(__name__)
 
@@ -270,6 +271,30 @@ class CrossDockedPocketDataset(TokenizedDecodeMixin, Dataset):
     def __getitem__(self, index):
         """Tokenize the ligand without changing its frame relative to the pocket."""
         self._require_tokens()
+        if (
+            cpu_enabled()
+            and type(self) is CrossDockedPocketDataset
+            and "get" not in vars(self)
+        ):
+            # All returned tensors must own their storage. Only the edge index
+            # passes through without tokenization or coordinate scaling.
+            record = self._read(index)
+            atoms, bonds, charges = torch.ops.morph_native.decode_tokens(
+                record["z"].long(),
+                record["edge_attr"].long(),
+                record["charges"].long() - self._charge_min,
+                self._z_to_atom_idx,
+                self._bond_to_idx,
+                self._charge_to_idx,
+            )
+            return make_chem_atomic(
+                x=self._scale(record["pos"]),
+                a=atoms,
+                c=charges,
+                e=bonds,
+                edge_index=record["edge_index"].clone(),
+                smiles=record["smiles"],
+            )
         data = self.get(index)
         return make_chem_atomic(
             x=self._scale(data.pos),
@@ -295,39 +320,57 @@ class CrossDockedPocketDataset(TokenizedDecodeMixin, Dataset):
                 "A pocket_vocab and distributions are required; use "
                 ".get_raw_pocket() for raw data"
             )
-        raw = self.get_raw_pocket(index)
-        pos = torch.from_numpy(raw["pos"]).float()
-        keep = torch.arange(len(pos))
-        if self.max_pocket_atoms is not None and len(pos) > self.max_pocket_atoms:
-            keep = (
-                torch.argsort(pos.square().sum(dim=1), stable=True)[
-                    : self.max_pocket_atoms
-                ]
-                .sort()
-                .values
-            )
-        elem_to_idx = {e: i for i, e in enumerate(self.pocket_vocab.atom_tokens)}
-        elements = [raw["elem"][i] for i in keep.tolist()]
-        unknown = sorted(set(elements) - elem_to_idx.keys())
-        if unknown:
-            raise ValueError(
-                f"Pocket elements absent from the pocket vocabulary: {unknown}"
-            )
-        if "0" not in self.pocket_vocab.charge_tokens:
+        atoms = self.pocket_vocab.atom_tokens
+        charges = self.pocket_vocab.charge_tokens
+        if "0" not in charges:
             raise ValueError("Pocket context requires neutral charge token '0'")
+        if (
+            cpu_enabled()
+            and type(self) is CrossDockedPocketDataset
+            and "get_raw_pocket" not in vars(self)
+        ):
+            # Gathered coordinates and annotations are fresh copies. Avoid copying
+            # the entire untrimmed protein or reading unused residue names.
+            record = self._read(index)
+            pos = torch.from_numpy(record["poc_pos"]).float()
+            keep, labels = torch.ops.morph_native.pocket_rows(
+                pos, record["poc_elem"], list(atoms), self.max_pocket_atoms or len(pos)
+            )
+            backbone, residues = record["poc_backbone"], record["poc_resid"]
+        else:
+            raw = self.get_raw_pocket(index)
+            pos = torch.from_numpy(raw["pos"]).float()
+            keep = torch.arange(len(pos))
+            if self.max_pocket_atoms is not None and len(pos) > self.max_pocket_atoms:
+                keep = (
+                    torch.argsort(pos.square().sum(dim=1), stable=True)[
+                        : self.max_pocket_atoms
+                    ]
+                    .sort()
+                    .values
+                )
+            elem_to_idx = {e: i for i, e in enumerate(atoms)}
+            elements = [raw["elem"][i] for i in keep.tolist()]
+            unknown = sorted(set(elements) - elem_to_idx.keys())
+            if unknown:
+                raise ValueError(
+                    f"Pocket elements absent from the pocket vocabulary: {unknown}"
+                )
+            labels = torch.tensor([elem_to_idx[e] for e in elements], dtype=torch.long)
+            backbone, residues = raw["backbone"], raw["resid"]
         pocket = make_chem_atomic(
-            x=self._scale(pos[keep]),
-            a=torch.tensor([elem_to_idx[e] for e in elements], dtype=torch.long),
-            c=torch.full(
-                (len(keep),),
-                self.pocket_vocab.charge_tokens.index("0"),
-                dtype=torch.long,
-            ),
+            x=self._scale(pos.index_select(0, keep)),
+            a=labels,
+            c=torch.full((len(keep),), charges.index("0"), dtype=torch.long),
             e=torch.empty(0, dtype=torch.long),
             edge_index=torch.empty((2, 0), dtype=torch.long),
         )
-        pocket.add_node_property("backbone", torch.from_numpy(raw["backbone"])[keep])
-        pocket.add_node_property("residue_index", torch.from_numpy(raw["resid"])[keep])
+        pocket.add_node_property(
+            "backbone", torch.from_numpy(backbone).index_select(0, keep)
+        )
+        pocket.add_node_property(
+            "residue_index", torch.from_numpy(residues).index_select(0, keep)
+        )
         return pocket
 
     def _field_values(self, key, suffix):

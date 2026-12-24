@@ -1,0 +1,28 @@
+# @package _global_
+defaults:
+  - tfpo_pocket
+  - _self_
+
+rl:
+  # Data and scientific dependencies are explicit local assets, never inferred.
+  benchmark_root: data/crossdocked_benchmark
+  pocket:
+    id: 0
+    npz: null
+  # Keep final weights; separately select by guarded raw affinity, not rank mean.
+  best:
+    metric: guarded_affinity
+    ema_beta: 0.9
+    warmup_steps: 20
+    pass_floor: 0.30
+    tanimoto_ceiling: 0.80
+  reward:
+    name: vina_pocket_rank
+    python: .venv-scoring/bin/python
+    group_size: ${rl.tfpo.group_size}
+    pocket_id: ${rl.pocket.id}
+    receptor_pdbqt: null
+    # Filled from the benchmark manifest by the runner; fail if IDs disagree.
+    center: null
+    receptor: null
+    timeout: 600

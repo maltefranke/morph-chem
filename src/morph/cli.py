@@ -205,6 +205,22 @@ def download_model(
 )
 @click.option("--steps", type=click.IntRange(min=1), default=100, show_default=True)
 @click.option(
+    "--performance",
+    type=click.Choice(["fast", "reference", "off"]),
+    help="Select a performance mode for this model.",
+)
+@click.option(
+    "--compile/--no-compile",
+    "compile_model",
+    default=None,
+    help="Compile the network on first use.",
+)
+@click.option(
+    "--precision",
+    type=click.Choice(["32-true", "bf16-mixed"]),
+    help="Override the bundle or generation preset precision.",
+)
+@click.option(
     "--ema/--no-ema",
     default=True,
     show_default=True,
@@ -255,6 +271,9 @@ def generate(
     device,
     steps,
     ema,
+    performance,
+    compile_model,
+    precision,
 ) -> None:
     """Generate molecules de-novo with an unconditional checkpoint.
 
@@ -266,7 +285,7 @@ def generate(
     import torch
     from rdkit import Chem
 
-    from morph.inference.generate import final_mol, record_mol
+    from morph.inference.generate import final_mol, molecule_properties
     from morph.inference.hub import load_pretrained
 
     try:
@@ -292,6 +311,9 @@ def generate(
             local_files_only=offline,
             steps=steps,
             use_ema=ema,
+            performance=performance,
+            compile_model=compile_model,
+            precision=precision,
         )
     except (ValueError, OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -328,15 +350,13 @@ def generate(
                     trajectory_dir / f"batch-{batch_index:06d}.pt",
                 )
             for traj, valid in zip(trajectories, is_valid, strict=True):
-                if valid:
-                    mol = final_mol(traj, model.vocab)
-                    if mol is not None:
-                        mol.SetProp("_Name", Chem.MolToSmiles(mol))
-                        writer.write(mol)
-                        n_written += 1
-                row = record_mol(traj, model.vocab)
+                mol = final_mol(traj, model.vocab)
+                row = molecule_properties(mol)
                 n_valid += int(valid)
-                if valid and row["smiles"] is not None:
+                if valid and mol is not None:
+                    mol.SetProp("_Name", row["smiles"])
+                    writer.write(mol)
+                    n_written += 1
                     unique_smiles.add(row["smiles"])
                 click.echo(
                     f"   [{attempted}] valid={valid} N={row['n_atoms']} "

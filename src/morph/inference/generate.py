@@ -11,6 +11,8 @@ The collecting API preserves every attempted trajectory with its validity flag.
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +20,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 import morph.config  # noqa: F401  (import registers OmegaConf resolvers)
+from morph.performance import (
+    active_preset,
+    configure_performance,
+    generation_settings,
+    option,
+    performance_mode,
+    report_performance,
+    resolve_performance,
+)
 
 # A wheel carries configs under ``morph/configs``. The source checkout keeps the
 # canonical tree at repository level, so editable installs use that as fallback.
@@ -91,6 +102,7 @@ def _prior_loader(
     batch_size: int | None = None,
     uniform_n_atoms_padding: int = 5,
     n_atoms_strategy: str = "uniform",
+    prefetch_executor=None,
 ):
     """Lazily draw prior graphs, keeping only the current batches in memory.
 
@@ -114,7 +126,7 @@ def _prior_loader(
     import torch
 
     from morph.dataset.core.flow_matching_wrapper import eval_collate_fn
-    from morph.flow_matching.prior import sample_prior_graph
+    from morph.flow_matching.prior import sample_prior_batch, sample_prior_graph
 
     if n_atoms_strategy == "uniform":
         n_min, n_max = _uniform_n_atoms_range(distributions, uniform_n_atoms_padding)
@@ -124,6 +136,48 @@ def _prior_loader(
             f"'empirical', got {n_atoms_strategy!r}"
         )
     prior_seed = int(torch.empty((), dtype=torch.int64).random_().item())
+    size = batch_size or min(n_mols, DEFAULT_BATCH_SIZE)
+    if active_preset() == "generation" and size > 0:
+        bounds = (n_min, n_max + 1) if n_atoms_strategy == "uniform" else None
+
+        class PriorBatches(torch.utils.data.IterableDataset):
+            def __len__(self):
+                return (n_mols + size - 1) // size
+
+            def __iter__(self):
+                if prefetch_executor is not None:
+                    generator = torch.Generator().manual_seed(prior_seed)
+
+                    def prepare(start):
+                        prior = sample_prior_batch(
+                            distributions,
+                            min(size, n_mols - start),
+                            bounds,
+                            generator=generator,
+                        )
+                        return prior, prior.clone()
+
+                    future = prefetch_executor.submit(prepare, 0)
+                    for start in range(size, n_mols, size):
+                        current = future.result()
+                        future = prefetch_executor.submit(prepare, start)
+                        yield current
+                    yield future.result()
+                    return
+                state = torch.Generator().manual_seed(prior_seed).get_state()
+                for start in range(0, n_mols, size):
+                    # Restore the caller's CPU RNG before yielding to prediction.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.set_rng_state(state)
+                        prior = sample_prior_batch(
+                            distributions, min(size, n_mols - start), bounds
+                        )
+                        state = torch.get_rng_state()
+                    yield prior, prior.clone()
+
+        return torch.utils.data.DataLoader(
+            PriorBatches(), batch_size=None, collate_fn=lambda pair: pair, num_workers=0
+        )
 
     class PriorDataset(torch.utils.data.IterableDataset):
         def __len__(self):
@@ -147,7 +201,7 @@ def _prior_loader(
 
     return torch.utils.data.DataLoader(
         PriorDataset(),
-        batch_size=batch_size or min(n_mols, DEFAULT_BATCH_SIZE),
+        batch_size=size,
         num_workers=0,
         collate_fn=eval_collate_fn,
     )
@@ -164,6 +218,24 @@ def load_checkpoint(module, checkpoint_path) -> None:
     module.load_state_dict(state_dict_for_module(sd, module), strict=True)
 
 
+def prepare_conditional_sampler(module, device, precision=None):
+    """Apply the pretrained CUDA defaults to evaluators that run without Lightning."""
+    import torch
+
+    device = torch.device(device)
+    compile_model, precision = generation_settings(device.type, None, precision)
+    precision = precision or "32-true"
+    if precision == "bf16-mixed":
+        if device.type != "cuda" or not torch.cuda.is_bf16_supported():
+            raise ValueError("Mixed BF16 evaluation requires a CUDA device with BF16")
+    elif precision != "32-true":
+        raise ValueError(f"Unsupported sampling precision {precision!r}")
+    if compile_model:
+        module.compile()
+    report_performance(device=device, precision=precision, compiled=module.is_compiled)
+    return precision
+
+
 def build_sampling_module(overrides, checkpoint=None):
     """Compose ``overrides`` and build a sampling-ready module — no dataset access.
 
@@ -174,18 +246,27 @@ def build_sampling_module(overrides, checkpoint=None):
     """
     from hydra import compose, initialize_config_dir
 
-    from morph.utils.run_config import configure_runtime
+    from morph.utils.run_config import configure_runtime, runtime_scope
 
     _load_repo_env()
-    configure_runtime()
 
     with initialize_config_dir(config_dir=str(_CONFIG_DIR), version_base="1.1"):
         cfg = compose(config_name="default", overrides=list(overrides))
-    module, vocab, distributions = _build_module(cfg)
-    if checkpoint is not None:
-        load_checkpoint(module, Path(checkpoint))
-    module.compile()
-    return module, vocab, distributions, cfg
+    with (
+        performance_mode(cfg.get("performance"), workload="generation"),
+        runtime_scope(),
+    ):
+        configure_runtime()
+        module, vocab, distributions = _build_module(cfg)
+        if checkpoint is not None:
+            load_checkpoint(module, Path(checkpoint))
+        module.compile()
+        report_performance(
+            device=cfg.trainer.trainer.accelerator,
+            precision=cfg.trainer.trainer.get("precision", "32-true"),
+            compiled=module.is_compiled,
+        )
+        return module, vocab, distributions, cfg
 
 
 def make_predict_trainer(cfg, *, callbacks=None):
@@ -225,19 +306,21 @@ def generate_denovo(
     ``trajectories[i][-1]`` is the generated molecule), including failures, so
     requesting ``n_mols`` never silently changes the denominator.
     """
-    import pytorch_lightning as pl
+    from morph.utils.run_config import runtime_scope
 
-    pl.seed_everything(seed)
-    module, vocab, _distributions, cfg = build_sampling_module(overrides, checkpoint)
-    return sample_module(
-        module,
-        vocab,
-        cfg,
-        n_mols=n_mols,
-        batch_size=batch_size,
-        seed=None,
-        return_traj=return_traj,
-    )
+    with runtime_scope(seed=seed):
+        module, vocab, _distributions, cfg = build_sampling_module(
+            overrides, checkpoint
+        )
+        return sample_module(
+            module,
+            vocab,
+            cfg,
+            n_mols=n_mols,
+            batch_size=batch_size,
+            seed=None,
+            return_traj=return_traj,
+        )
 
 
 def sample_module(
@@ -285,38 +368,58 @@ def sample_module_batches(
     includes invalid attempts. Lightning retains no predictions. Consumers
     control whether results are written, summarized or retained. Memory is
     bounded by batch size (and integration steps with ``return_traj=True``).
+
+    With process validation, a callback can run one batch after sampling.
+    Keep callbacks independent of the sampler's RNG and mutable model state.
     """
+    from morph.utils.run_config import runtime_scope
+
+    settings = getattr(module, "_performance", None)
+    with performance_mode(settings, workload="generation"), runtime_scope(seed=seed):
+        return _sample_batches(module, cfg, on_batch, n_mols, batch_size, return_traj)
+
+
+def _sample_batches(module, cfg, on_batch, n_mols, batch_size, return_traj):
     import pytorch_lightning as pl
     from lightning_fabric.utilities.apply_func import move_data_to_device
+
+    from morph.utils.run_config import compiler_settings
 
     if n_mols < 1 or (batch_size is not None and batch_size < 1):
         raise ValueError("n_mols and batch_size must be positive")
     if not callable(on_batch):
         raise TypeError("on_batch must be callable")
-    if seed is not None:
-        pl.seed_everything(seed)
     module.predict_return_traj = return_traj
-
-    # Use the module's prior directly: the initial graph and every insertion
-    # renoising step therefore share the exact same categorical probabilities.
-    loader = _prior_loader(
-        module.distributions,
-        n_mols,
-        batch_size,
-        uniform_n_atoms_padding=int(cfg.data.get("uniform_n_atoms_padding", 5)),
-        n_atoms_strategy=str(cfg.data.n_atoms_strategy),
-    )
 
     class BatchConsumer(pl.Callback):
         attempted = 0
+        pending = None
+
+        def flush(self):
+            if self.pending is not None:
+                mols, futures = self.pending
+                self.pending = None
+                flags = [flag for future in futures for flag in future.result()]
+                self.deliver(mols, flags, cpu=True)
+
+        def on_predict_epoch_end(self, trainer, pl_module):
+            self.flush()
 
         def on_predict_batch_end(
             self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0
         ):
+            # The next GPU batch has finished. Deliver the previous one first,
+            # including when this batch fell back to synchronous validation.
+            self.flush()
             if not isinstance(outputs, dict):
                 raise RuntimeError("Prediction output must be a dictionary")
             batch_mols = outputs.get("all_mols")
-            batch_valid = outputs.get("is_valid")
+            if "_pending_validity" in outputs:
+                self.pending = (batch_mols, outputs["_pending_validity"])
+            else:
+                self.deliver(batch_mols, outputs.get("is_valid"), cpu=False)
+
+        def deliver(self, batch_mols, batch_valid, *, cpu):
             if (
                 batch_mols is None
                 or batch_valid is None
@@ -327,19 +430,52 @@ def sample_module_batches(
                 )
             if self.attempted + len(batch_mols) > n_mols:
                 raise RuntimeError(f"Prediction output exceeds {n_mols} attempts")
-            on_batch(
-                move_data_to_device(batch_mols, "cpu"), [bool(v) for v in batch_valid]
-            )
+            if not cpu:
+                batch_mols = move_data_to_device(batch_mols, "cpu")
+            on_batch(batch_mols, [bool(v) for v in batch_valid])
             self.attempted += len(batch_mols)
 
-    consumer = BatchConsumer()
-    trainer = make_predict_trainer(cfg, callbacks=[consumer])
-    try:
+    size = batch_size or DEFAULT_BATCH_SIZE
+    bulk = not return_traj and n_mols > size and active_preset() == "generation"
+    workers = int(option("VALIDATION_WORKERS", "0")) if bulk else 0
+    if workers < 0:
+        raise ValueError("MORPH_VALIDATION_WORKERS must be nonnegative")
+    with ExitStack() as stack:
+        prefetch = None
+        if bulk:
+            prefetch = stack.enter_context(
+                ThreadPoolExecutor(
+                    max_workers=1,
+                    initializer=configure_performance,
+                    initargs=("generation", resolve_performance()),
+                )
+            )
+        # Draw from the same prior as every insertion renoising step.
+        loader = _prior_loader(
+            module.distributions,
+            n_mols,
+            batch_size,
+            uniform_n_atoms_padding=int(cfg.data.get("uniform_n_atoms_padding", 5)),
+            n_atoms_strategy=str(cfg.data.n_atoms_strategy),
+            prefetch_executor=prefetch,
+        )
+        if (
+            workers > 0
+            and getattr(
+                getattr(module, "representation", None), "requires_topology", False
+            )
+            and module.vocab.edge_tokens[0] == "<NO_BOND>"
+        ):
+            from morph.utils.batch_validation import validation_workers
+
+            stack.enter_context(validation_workers(module, min(workers, size)))
+
+        consumer = BatchConsumer()
+        trainer = make_predict_trainer(cfg, callbacks=[consumer])
+        # Lightning leaves the Trainer attached to the module.
+        stack.callback(trainer.callbacks.remove, consumer)
+        stack.enter_context(compiler_settings(module))
         trainer.predict(module, dataloaders=loader, return_predictions=False)
-    finally:
-        # Lightning leaves the Trainer attached to the module. Do not let its
-        # callback list keep a consumer (and any collected output) alive.
-        trainer.callbacks.remove(consumer)
     if consumer.attempted != n_mols:
         raise RuntimeError(
             f"Requested {n_mols} molecules, received {consumer.attempted}"
@@ -361,14 +497,23 @@ def final_mol(traj, vocab):
 def record_mol(traj, vocab) -> dict:
     """Summarize a trajectory's final molecule (SMILES / mol block / N / logP)."""
     from rdkit import Chem
-    from rdkit.Chem import Crippen
 
     mol = final_mol(traj, vocab)
+    return {
+        **molecule_properties(mol),
+        "molblock": Chem.MolToMolBlock(mol) if mol is not None else None,
+    }
+
+
+def molecule_properties(mol) -> dict:
+    """Compute the final-molecule fields shared by the CLI and record export."""
+    from rdkit import Chem
+    from rdkit.Chem import Crippen
+
     if mol is None:
         return {
             "valid": False,
             "smiles": None,
-            "molblock": None,
             "n_atoms": None,
             "logp": None,
         }
@@ -379,7 +524,6 @@ def record_mol(traj, vocab) -> dict:
     return {
         "valid": True,
         "smiles": Chem.MolToSmiles(mol),
-        "molblock": Chem.MolToMolBlock(mol),
         "n_atoms": Chem.AddHs(mol).GetNumAtoms(),
         "logp": lp,
     }

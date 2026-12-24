@@ -51,6 +51,24 @@ def node_edit_probabilities(
     )
 
 
+def euler_position_mean(
+    x: torch.Tensor,
+    endpoint: torch.Tensor,
+    t_node: torch.Tensor,
+    dt: float | torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Return the differentiable Euler mean before noise or recentering.
+
+    Positions use normalized model coordinates. ``t_node`` has one time per
+    node; ``dt`` is a scalar or a per-node column tensor broadcastable to ``x``.
+    Both denominator bounds preserve the production endpoint clamp.
+    """
+    rate = (1 - t_node).clamp(min=eps, max=1 - eps).reciprocal()
+    return x + (endpoint - x) * rate.unsqueeze(-1) * dt
+
+
 @dataclass(frozen=True)
 class InsertionStepTrace:
     """Realized insertion edits in the pre-edit node index space."""
@@ -63,17 +81,26 @@ class InsertionStepTrace:
 
 @dataclass(frozen=True)
 class IntegrationStepTrace:
-    """Edits realized by one production integration step."""
+    """Sampled decisions and realized edits in the pre-edit node index space.
+
+    ``sampled_node_deletions`` and ``sampled_insertions`` retain the original
+    draws before size safeguards restore nodes or cancel insertions. The
+    existing ``node_deletions`` and ``insertions`` masks describe applied edits.
+    ``node_substitutions`` is unchanged by those safeguards, so its sampled and
+    applied masks coincide.
+    """
 
     positions: torch.Tensor
     atom_type_targets: torch.Tensor
     charge_targets: torch.Tensor
     node_substitutions: torch.Tensor
     node_deletions: torch.Tensor
+    sampled_node_deletions: torch.Tensor
     edge_index: torch.Tensor
     edge_type_targets: torch.Tensor
     edge_substitutions: torch.Tensor
     insertions: torch.Tensor
+    sampled_insertions: torch.Tensor
     insertion: InsertionStepTrace | None
 
 
@@ -82,7 +109,8 @@ class SamplingStepTrace:
     """Observable model outputs, edits, and states for one sampling step.
 
     Tensor references are valid during the callback. Consumers retaining a
-    trace should detach and clone only the fields they need.
+    trace should detach and clone only the fields they need. ``mol_t`` includes
+    context coordinates before next-state recentering, as seen by the model.
     """
 
     mol_t: object
@@ -100,5 +128,6 @@ __all__ = [
     "NodeEditProbabilities",
     "SamplingStepTrace",
     "ScheduleStepMasses",
+    "euler_position_mean",
     "node_edit_probabilities",
 ]
